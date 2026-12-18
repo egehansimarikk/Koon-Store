@@ -1,0 +1,337 @@
+# Kōon Store
+
+[![CI](https://github.com/egehansimarikk/Koon-Store/actions/workflows/ci.yml/badge.svg)](https://github.com/egehansimarikk/Koon-Store/actions/workflows/ci.yml)
+[![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+
+A fast, standalone software center for **Kōon OS** and other Linux desktops, written in
+Rust with [Slint](https://slint.dev) and the shared Material You 3 crate `koon-m3`.
+Wayland first, with an X11 fallback.
+
+> **Türkçe özet — Kōon Mağazası.** Kōon Mağazası, Kōon OS ve diğer Linux masaüstleri için
+> hızlı bir yazılım merkezidir. Kōon uygulamaları kendiliğinden yüklenir (GitHub Releases
+> üzerinden yerleşik liste; isteğe bağlı kendi `apps-manifest.json` adresiniz de
+> kullanılabilir), Flathub uygulamaları Flathub API v2 ile gezilir ve `flatpak` komutuyla
+> güvenle kurulur, güncellenir, kaldırılır ve başlatılır (kullanıcı veya sistem kapsamı).
+> Ağ erişimi yalnızca HTTPS ile `curl` üzerinden yapılır. Arayüz Türkçe ve İngilizcedir;
+> Material You 3 temasının birden çok vurgu rengi vardır. GNU GPL v3.0 ile lisanslıdır.
+> Kurulum için aşağıdaki [Installation](#installation) bölümüne bakın.
+
+## Overview
+
+Version 0.1.0 covers two sources:
+
+- **Kōon apps**, which load by themselves: a built-in registry whose versions and
+  downloads come from each app's latest GitHub release.
+- **Flathub**, through its public API (v2) and the `flatpak` command.
+
+It does not manage RPM/DNF/OSTree packages, has no accounts or reviews, and runs no
+background service.
+
+## Features
+
+- **Automatic Kōon Apps.** Nothing to configure: the store reads the latest GitHub Release of
+  each Kōon app (AppImage, `.tar.gz`, `.rpm`), checks downloads against GitHub's SHA-256
+  digest and offers install, update and uninstall. Point it at your own
+  [`apps-manifest.json`](#apps-manifestjson) to override the built-in list.
+- **Flathub browsing and safe Flatpak management.** Search and browse Flathub through API v2;
+  install, update, uninstall and launch apps with the `flatpak` CLI, in **user** or **system**
+  scope. Commands are built as argument lists (never through a shell) and app ids are validated.
+- **Task queue.** Installs, updates and removals show live progress in a task drawer and can be
+  cancelled.
+- **HTTPS-only networking.** All network access goes through `curl`; `http://` addresses are
+  refused, also after redirects. No TLS/HTTP stack is built into the program.
+- **XDG-friendly.** Settings in `$XDG_CONFIG_HOME`, API answers and icons cached in
+  `$XDG_CACHE_HOME` (15 minutes), the last good answer shown when offline.
+- **Material You 3 theming.** Light, dark or system theme, and multi-color accents
+  (system wallpaper, blue, violet, teal, green, amber, coral, slate).
+- **Self-updating, the way it was installed.** Kōon Store checks GitHub Releases for a newer
+  version (at most once an hour, quietly) and shows a small notice. A portable copy replaces
+  itself, a `.deb`/`.rpm` install is upgraded through `pkexec`, and anything else only links to
+  the release. See [Updating Kōon Store](#updating-kōon-store).
+- **English and Turkish** interface.
+
+## Screenshots
+
+_Screenshots will be added here._
+
+<!--
+![Home](docs/screenshots/home.png)
+![App page](docs/screenshots/app.png)
+-->
+
+## Installation
+
+Download the latest files from the [Releases page](https://github.com/egehansimarikk/Koon-Store/releases).
+Every release lists the SHA-256 sums in `SHA256SUMS.txt`:
+
+```sh
+sha256sum -c SHA256SUMS.txt --ignore-missing
+```
+
+Releases are built for **x86_64** Linux.
+
+**Debian / Ubuntu (`.deb`)**
+
+```sh
+sudo apt install ./koon-store_<version>_amd64.deb
+```
+
+**Fedora / openSUSE (`.rpm`)**
+
+```sh
+sudo dnf install ./koon-store-<version>-1.x86_64.rpm
+```
+
+**Any distribution (`.tar.gz`)**
+
+```sh
+tar xzf koon-store-<version>-x86_64-linux.tar.gz
+cd koon-store-<version>-x86_64-linux
+./koon-store
+# optional: desktop entry and icon for the current user
+install -Dm644 assets/koon-store.desktop ~/.local/share/applications/koon-store.desktop
+install -Dm644 assets/koon-store.svg ~/.local/share/icons/hicolor/scalable/apps/koon-store.svg
+```
+
+**Runtime requirements.** `curl` (all network access goes through it) and, to install Flathub
+apps, `flatpak` with the `flathub` remote:
+
+```sh
+flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+```
+
+The store tells you in a banner when either is missing, and browsing still works.
+
+## Updating Kōon Store
+
+On start (unless you switch it off in Settings → *Kōon Store updates*), and when you press
+**Check now** or Ctrl+R, the store asks GitHub for the latest release of
+`egehansimarikk/Koon-Store`. The answer is cached for an hour, a failure (offline, GitHub's rate
+limit) is silent, and only stable `vX.Y.Z` releases newer than the running version count. A small
+notice shows `current → new`, how this copy was installed, and a button.
+
+How the store was installed is detected from where the program runs:
+
+| Detected | How | What the button does |
+| --- | --- | --- |
+| **Portable** (tarball, a folder you can write, outside `/usr`) | `koon-store` is replaced in place | *Update now*, then *Restart*. Your launcher (`~/.local/share/applications/koon-store.desktop`, keeping its `Exec=` line) and icon are refreshed only if they already exist |
+| **`.deb`** (`/usr/bin/koon-store` owned by the `koon-store` dpkg package) | `pkexec apt-get install -y <file>` (or `dpkg -i`) | *Update now* asks for the administrator password |
+| **`.rpm`** (owned by the `koon-store` rpm package) | `pkexec dnf install -y <file>` (or `rpm -Uvh`) | *Update now* asks for the administrator password |
+| **Immutable / OSTree / bootc** (`/run/ostree-booted`, or a read-only `/usr`) | nothing is written | System builds update with the OS image: *View release* and *Check now* |
+| **Development build** (inside a Cargo `target/` folder, or `~/.cargo/bin`) | never overwritten | *View release* |
+| **Unknown** (somewhere only an administrator can write, owned by no package) | nothing is written | *View release* |
+
+Every update downloads the matching release file **and** `SHA256SUMS.txt` over HTTPS (`curl`,
+GitHub only), and refuses to continue unless the SHA-256 of the file matches. A portable update
+also runs the new program with `--version` before it replaces the old one. The checksum file
+comes from the same release, so it protects against damaged or swapped downloads, not against a
+compromised release. Updates are published for x86_64 only; other machines get *View release*.
+
+## Building from source
+
+Requires Rust 1.95 or newer (edition 2024) and the Linux development libraries Slint's
+windowing backends need. On Debian/Ubuntu:
+
+```sh
+sudo apt install build-essential pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libfontconfig1-dev libwayland-dev libegl1-mesa-dev libgl1-mesa-dev
+```
+
+```sh
+cargo run --release                  # the window
+cargo run -- org.mozilla.firefox     # open straight to an app (also: koon:<id>)
+cargo run -- --help
+cargo test --locked
+```
+
+`koon-m3` (and its sibling crates) is a git dependency: tag `v0.2.1` of
+[`egehansimarikk/koon-apps`](https://github.com/egehansimarikk/koon-apps). `build.rs` finds the
+library's Slint files through `cargo metadata`, falling back to the matching checkout in
+`$CARGO_HOME/git/checkouts`.
+
+### Developing against a local koon-m3
+
+To build against a local checkout of `koon-apps`, create an **untracked** `.cargo/config.toml`
+next to `Cargo.toml` (do not commit it):
+
+```toml
+[patch."https://github.com/egehansimarikk/koon-apps"]
+koon-m3 = { path = "/path/to/koon-apps/crates/koon-m3" }
+koon-i18n = { path = "/path/to/koon-apps/crates/koon-i18n" }
+koon-sys = { path = "/path/to/koon-apps/crates/koon-sys" }
+koon-ipc = { path = "/path/to/koon-apps/crates/koon-ipc" }
+```
+
+Cargo will then also use the patched `koon-m3` for the Slint files. Alternatively, set
+`KOON_M3_UI=/path/to/koon-apps/crates/koon-m3/ui` to name the folder yourself. Note that
+`Cargo.lock` changes while a patch is active; do not commit that change.
+
+## Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| Ctrl+F, Ctrl+K | Focus the search field |
+| Ctrl+R | Refresh |
+| Esc | Close dialog, then task drawer, then app page, then clear search |
+
+## Settings
+
+Stored in `$XDG_CONFIG_HOME/koon-store/settings.json` (usually
+`~/.config/koon-store/settings.json`), written when you change something:
+
+| Key | Values |
+| --- | --- |
+| `theme` | `system`, `light`, `dark` |
+| `accent` | `system` (wallpaper), `blue`, `violet`, `teal`, `green`, `amber`, `coral`, `slate` |
+| `flatpak_scope` | `user` (default) or `system` |
+| `manifest_url` | optional address of your own manifest; empty (the default) uses the built-in list |
+| `check_updates` | `true` (default) or `false`: look for a new Kōon Store on start. "Check now" and Ctrl+R still work |
+
+`KOON_STORE_MANIFEST_URL` overrides `manifest_url` for one run. In Settings the
+address is hidden until you choose "Use my own manifest address…"; "Reset to
+default" clears it.
+
+The accent is one seed colour passed to koon-m3, which tints the surfaces from
+it (`Surfaces::tinted`); "System" follows the Kōon wallpaper palette live. The
+accent is used strongly only for Install/Update buttons, the active rail item
+and focus rings, so icons and screenshots stay the colourful part.
+
+## Files
+
+| Where | What |
+| --- | --- |
+| `$XDG_CONFIG_HOME/koon-store/settings.json` | settings |
+| `$XDG_CACHE_HOME/koon-store/` | API answers (15 min; the latest Kōon Store release 60 min) and icons; "Clear cache" in Settings empties it |
+| `$XDG_CACHE_HOME/koon-store/self-update/` | the file of an update while it is installed; emptied afterwards |
+| `~/.local/share/koon-store/apps/<id>/` | Kōon apps the store installed |
+| `~/.local/share/koon-store/installed.json` | which Kōon apps and versions those are |
+| `~/Downloads/` (or `XDG_DOWNLOAD_DIR`) | `.rpm` files saved on request |
+
+## Where the Kōon apps come from
+
+Nothing needs to be configured. On start the store loads the Kōon apps and
+Flathub's popular apps together, and picks the Kōon list in this order:
+
+1. **Your own address** (Settings, or `KOON_STORE_MANIFEST_URL`), if you set
+   one. It is used alone; if it fails, the error is shown rather than hidden.
+2. **`DEFAULT_MANIFEST_URL`** (`src/builtin.rs`), a manifest the project may
+   host. It is empty for now, so this step is skipped.
+3. **The built-in list** (`APPS` in `src/builtin.rs`): Prism, Neiro, Nocturne,
+   Kōon DSP, Kōon Notes and the Kōon Suite (`koon-apps`). For each, the store
+   asks GitHub for `releases/latest` of the repository under `egehansimarikk`
+   and offers its `.AppImage`, `.tar.gz` and `.rpm` files, checked against
+   GitHub's SHA-256 digest. A repository without a release is still listed.
+
+Answers are cached for 15 minutes in `$XDG_CACHE_HOME/koon-store/api/`, which
+keeps the store well inside GitHub's 60 anonymous requests an hour (six per
+refresh). If GitHub cannot be reached, the last saved answer is shown and
+marked as old.
+
+## `apps-manifest.json`
+
+The format of a manifest, for your own address or for a future default. It must
+be `https://`; for testing a manifest before publishing, an absolute path or
+`file://` address works too.
+
+```json
+{
+  "schema": 1,
+  "apps": [
+    {
+      "id": "prism",
+      "name": "Prism",
+      "summary": "The Kōon browser",
+      "description": "A fast browser.\nLonger text, shown on the app page.",
+      "version": "1.4.2",
+      "developer": "Kōon",
+      "license": "GPL-3.0-or-later",
+      "icon": "https://example.org/prism.png",
+      "homepage": "https://example.org/prism",
+      "repo": "https://github.com/egehansimarikk/Prism",
+      "categories": ["Network", "WebBrowser"],
+      "flatpak_id": "org.koon.Prism",
+      "screenshots": ["https://example.org/prism-1.png"],
+      "assets": [
+        {
+          "arch": "x86_64",
+          "type": "appimage",
+          "url": "https://example.org/Prism-1.4.2-x86_64.AppImage",
+          "sha256": "<64 hex characters>",
+          "size": 52428800
+        },
+        {
+          "arch": "aarch64",
+          "type": "tar.gz",
+          "url": "https://example.org/prism-1.4.2-aarch64.tar.gz",
+          "exec": "prism/bin/prism"
+        },
+        { "arch": "x86_64", "type": "rpm", "url": "https://example.org/prism-1.4.2.x86_64.rpm" }
+      ]
+    }
+  ]
+}
+```
+
+Fields (all optional except what is marked):
+
+| Field | Meaning |
+| --- | --- |
+| `id` | **Required** unless `name` is given (then a slug of it is used). Letters, digits, `.`, `_`, `-`; becomes a folder name. |
+| `name` | Display name. Defaults to `id`. |
+| `summary` | One line for cards. Defaults to the first sentence of `description`. |
+| `description` | Plain text for the app page. |
+| `version` | Compared with the installed version to offer an update. |
+| `developer`, `license` | Shown as chips on the app page. |
+| `icon`, `screenshots` | `https://` addresses; others are ignored. |
+| `homepage`, `repo` | `https://` links. |
+| `categories` | Free text. |
+| `flatpak_id` | If the app is also a Flatpak: used to install it from Flathub when there is no download for this machine, and to merge the Kōon and Flathub entries in search. |
+| `assets[]` | Downloads. `arch`: `x86_64`, `aarch64` or `any` (guessed from the address when missing). `type`: `appimage`, `tar.gz` (also `tgz`) or `rpm` (guessed from the address when missing). `sha256`: checked after download when present. `exec`: for archives, the program to start, relative to the archive root. `size`: bytes, for the progress bar. |
+
+What is also accepted: a bare array instead of `{"apps": [..]}`, `apps` as an
+object keyed by id, `assets` as an object keyed by architecture, and common
+alternative key names (`title`, `author`, `website`, `downloads`, …). An entry
+without a usable id or name is skipped and the rest still load. Only invalid
+JSON, or a file with no list of apps, is an error, and Flathub keeps working
+either way. When the network fails, the last good copy is shown with a note.
+
+How downloads are handled:
+
+- **AppImage:** saved to `~/.local/share/koon-store/apps/<id>/` and made executable.
+- **tar.gz:** the file list is checked first (no absolute paths or `..`), then
+  extracted into the same folder. Give `exec` for the store to be able to
+  start it; without it the app installs but has no Open button.
+- **rpm:** after an explicit confirmation it is only *downloaded* to your
+  Downloads folder. Kōon Store never installs system packages in 0.1.0.
+- Older versions are removed after a new one is in place. Uninstall removes the folder.
+
+## Known limits
+
+- `flatpak` prints no percentages when its output is not a terminal, so Flatpak
+  installs show an indeterminate bar with the current step ("Installing
+  runtime/…"). Kōon downloads show real progress.
+- System-scope Flatpak operations rely on polkit to ask for permission.
+- Flatpak operations run one at a time; Kōon downloads run in parallel.
+- Dynamic accent is a single seed colour run through koon-m3's tint, not a full
+  Material colour-science palette.
+
+## Contributing
+
+Bug reports and feature requests are welcome through the
+[issue templates](https://github.com/egehansimarikk/Koon-Store/issues/new/choose). Before sending
+a change, read [CLAUDE.md](CLAUDE.md) (the engineering guide, for humans too) and run:
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+Unit tests cover the manifest, Flathub responses, `flatpak` output, search and merging,
+settings, the cache and the installer. `src/app_tests.rs` drives the real window on Slint's
+testing backend (no display needed). They never touch the network or run `flatpak`.
+
+## License
+
+Kōon Store is free software, licensed under the **GNU General Public License v3.0 or later**
+(GPL-3.0-or-later). See [LICENSE](LICENSE) for the full text.
