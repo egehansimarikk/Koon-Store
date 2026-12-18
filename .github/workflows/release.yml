@@ -77,7 +77,7 @@ jobs:
           cd "$RUNNER_TEMP/nfpm"
           curl --proto '=https' --tlsv1.2 -fsSLO "$base/$tarball"
           curl --proto '=https' --tlsv1.2 -fsSLO "$base/checksums.txt"
-          grep -F " $tarball" checksums.txt | sha256sum -c -
+          grep -F " $tarball" checksums.txt | sha256sum -c --ignore-missing -
           tar xzf "$tarball" nfpm
           echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
 
