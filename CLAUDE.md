@@ -25,6 +25,7 @@ src/net.rs          HTTPS through `curl` (the only network code)
 src/cache.rs        On-disk cache under $XDG_CACHE_HOME/koon-store (api/ 15 min TTL, icons/)
 src/settings.rs     settings.json under $XDG_CONFIG_HOME/koon-store; loading never fails
 src/self_update.rs  The store updating itself: release check, install-method detection, apply (below)
+src/desktop.rs      Menu entry and icon of an installed Kōon app (only touches files it marked)
 src/images.rs       Icon/screenshot decoding off the UI thread into SharedPixelBuffer
 src/worker.rs       Turns reporting background work into a Stream; dropping it cancels the work
 src/strings.rs      Every user-visible sentence, per language (EN, TR)

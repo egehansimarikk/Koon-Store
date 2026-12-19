@@ -12,7 +12,9 @@
 //! `sha256` when there is one, and goes through a `.part` file, so a
 //! cancelled or failed download never leaves something that looks installed.
 //! What is installed is listed in `installed.json` in the same folder.
+//! An app with a program also gets a menu entry (`desktop.rs`).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -23,6 +25,7 @@ use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::desktop::{self, Meta};
 use crate::koon_manifest::{is_safe_id, safe_relative};
 use crate::models::{AppEntry, Asset, AssetKind};
 use crate::{net, worker};
@@ -34,6 +37,17 @@ pub struct Dirs {
     pub data: PathBuf,
     /// Where `.rpm` files are saved.
     pub downloads: PathBuf,
+    /// `~/.local/share`: menu entries and their icons go here.
+    pub share: PathBuf,
+    /// The system's data folders, whose menu entries must not be hidden.
+    pub system_share: Vec<PathBuf>,
+    /// Whether to run the desktop's menu refresh tools.
+    pub refresh_menu: bool,
+}
+
+/// `$XDG_DATA_HOME` when it is an absolute path, else `~/.local/share`.
+fn data_home(xdg: Option<OsString>, home: &Path) -> PathBuf {
+    xdg.map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/share"))
 }
 
 impl Dirs {
@@ -43,7 +57,11 @@ impl Dirs {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join("Downloads"));
-        Self { data: koon_sys::data_dir().join("koon-store"), downloads }
+        let share = data_home(std::env::var_os("XDG_DATA_HOME"), &home);
+        let system = std::env::var_os("XDG_DATA_DIRS").filter(|v| !v.is_empty());
+        let system = system.unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+        let system_share = std::env::split_paths(&system).filter(|p| p.is_absolute() && *p != share).collect();
+        Self { data: share.join("koon-store"), downloads, share, system_share, refresh_menu: true }
     }
 
     pub fn apps(&self) -> PathBuf {
@@ -142,10 +160,10 @@ pub enum Event {
 /// Downloads and installs `asset` of `app`. The stream ends with one
 /// [`Event::Finished`] or [`Event::Failed`]; dropping it cancels the install.
 pub fn install(app: &AppEntry, asset: Asset, dirs: Dirs) -> impl Stream<Item = Event> + Send + 'static {
-    let (id, version) = (app.id.clone(), app.version.clone());
+    let (meta, version) = (Meta::of(app), app.version.clone());
     worker::stream(move |tx| {
         async move {
-            let last = match run_install(&id, version.as_deref(), &asset, &dirs, &tx).await {
+            let last = match run_install(&meta, version.as_deref(), &asset, &dirs, &tx).await {
                 Ok(outcome) => Event::Finished(outcome),
                 Err(why) => Event::Failed(why),
             };
@@ -170,12 +188,13 @@ fn version_dir(version: Option<&str>) -> String {
 }
 
 async fn run_install(
-    id: &str,
+    meta: &Meta,
     version: Option<&str>,
     asset: &Asset,
     dirs: &Dirs,
     tx: &UnboundedSender<Event>,
 ) -> Result<Outcome, String> {
+    let id = meta.id.as_str();
     if !is_safe_id(id) {
         return Err(format!("{id:?} is not a safe app id"));
     }
@@ -210,7 +229,44 @@ async fn run_install(
     .await;
     // Whatever happened, the partial file is no longer needed.
     let _ = tokio::fs::remove_file(&part).await;
+    if let Ok(Outcome::Installed(app)) = &finished {
+        add_to_menu(meta, app, dirs).await;
+        desktop::refresh(dirs).await;
+    }
     finished
+}
+
+/// Puts an installed app in the application menu, or takes its old entry out
+/// when it has no program. A failure here does not undo the install.
+async fn add_to_menu(meta: &Meta, app: &InstalledKoon, dirs: &Dirs) {
+    let folder = dirs.apps().join(&meta.id);
+    let result = match &app.exec {
+        Some(exec) => {
+            // An AppImage is the program itself; an archive has its own folder.
+            let unpacked = folder.join(version_dir(app.version.as_deref()));
+            let root = exec.starts_with(&unpacked).then_some(unpacked.as_path());
+            desktop::add(dirs, meta, exec, root).await
+        }
+        None => desktop::remove(dirs, &meta.id),
+    };
+    if let Err(why) = result {
+        tracing::warn!("menu entry of {}: {why}", meta.id);
+    }
+}
+
+/// Adds the menu entries that apps installed by an older store do not have.
+pub async fn repair_menu(dirs: Dirs, apps: Vec<(Meta, InstalledKoon)>) {
+    let mut added = false;
+    for (meta, app) in apps {
+        let ours = app.exec.as_deref().is_some_and(|e| e.starts_with(dirs.apps().join(&meta.id)) && e.is_file());
+        if ours && is_safe_id(&meta.id) && !desktop::has_entry(&dirs, &meta.id) {
+            add_to_menu(&meta, &app, &dirs).await;
+            added = true;
+        }
+    }
+    if added {
+        desktop::refresh(&dirs).await;
+    }
 }
 
 /// Runs `curl` into `part`, reporting how large the file has grown.
@@ -393,17 +449,20 @@ async fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
 
 // --- removing and starting ---
 
-/// Deletes the files of an installed app (not its settings or data).
+/// Deletes the files and menu entry of an installed app (not its settings or data).
 pub async fn uninstall(dirs: &Dirs, id: &str) -> Result<(), String> {
     if !is_safe_id(id) {
         return Err(format!("{id:?} is not a safe app id"));
     }
     let folder = dirs.apps().join(id);
     match tokio::fs::remove_dir_all(&folder).await {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("{}: {e}", folder.display())),
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", folder.display())),
     }
+    let removed = desktop::remove(dirs, id);
+    desktop::refresh(dirs).await;
+    removed
 }
 
 /// Starts an installed app, detached from the store.
@@ -478,6 +537,43 @@ mod tests {
         assert!(err.contains("checksum"), "{err}");
     }
 
+    fn test_dirs(tmp: &TempDir) -> Dirs {
+        Dirs {
+            data: tmp.path().join("data"),
+            downloads: tmp.path().join("dl"),
+            share: tmp.path().join("share"),
+            system_share: Vec::new(),
+            refresh_menu: false,
+        }
+    }
+
+    fn meta(id: &str) -> Meta {
+        Meta { id: id.into(), name: id.into(), comment: String::new(), categories: Vec::new(), icon_url: None }
+    }
+
+    #[test]
+    fn xdg_data_home_is_respected_when_absolute() {
+        let home = Path::new("/home/u");
+        assert_eq!(data_home(Some("/x y/share".into()), home), Path::new("/x y/share"));
+        assert_eq!(data_home(Some("relative".into()), home), Path::new("/home/u/.local/share"));
+        assert_eq!(data_home(None, home), Path::new("/home/u/.local/share"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_menu_entry_is_repaired_and_uninstalling_removes_it() {
+        let tmp = TempDir::new();
+        let dirs = test_dirs(&tmp);
+        let exec = dirs.apps().join("prism/1.0/prism-1.0/prism");
+        std::fs::create_dir_all(exec.parent().expect("a folder")).expect("mkdir");
+        std::fs::write(&exec, b"x").expect("write");
+        let app = InstalledKoon { id: "prism".into(), version: Some("1.0".into()), exec: Some(exec) };
+
+        repair_menu(dirs.clone(), vec![(meta("prism"), app)]).await;
+        assert!(desktop::has_entry(&dirs, "prism"));
+        assert_eq!(uninstall(&dirs, "prism").await, Ok(()));
+        assert!(!desktop::has_entry(&dirs, "prism"));
+    }
+
     fn asset(kind: AssetKind) -> Asset {
         Asset { kind, arch: "x86_64".into(), url: "https://x.org/a".into(), size: None, sha256: None, exec: None }
     }
@@ -486,7 +582,7 @@ mod tests {
     async fn an_appimage_is_made_executable_and_older_versions_are_removed() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new();
-        let dirs = Dirs { data: tmp.path().join("data"), downloads: tmp.path().join("dl") };
+        let dirs = test_dirs(&tmp);
         let folder = dirs.apps().join("prism");
         std::fs::create_dir_all(&folder).expect("mkdir");
         std::fs::write(folder.join("1.0-Prism.AppImage"), b"old").expect("write");
@@ -514,7 +610,7 @@ mod tests {
     #[tokio::test]
     async fn a_package_is_saved_but_never_installed() {
         let tmp = TempDir::new();
-        let dirs = Dirs { data: tmp.path().join("data"), downloads: tmp.path().join("dl") };
+        let dirs = test_dirs(&tmp);
         std::fs::create_dir_all(&dirs.downloads).expect("mkdir");
         let part = dirs.downloads.join(".p.rpm.part");
         std::fs::write(&part, b"rpm").expect("write");
@@ -528,7 +624,7 @@ mod tests {
     #[tokio::test]
     async fn a_tarball_is_unpacked_and_its_program_found() {
         let tmp = TempDir::new();
-        let dirs = Dirs { data: tmp.path().join("data"), downloads: tmp.path().join("dl") };
+        let dirs = test_dirs(&tmp);
         let folder = dirs.apps().join("prism");
         std::fs::create_dir_all(&folder).expect("mkdir");
 
@@ -568,7 +664,7 @@ mod tests {
     #[tokio::test]
     async fn uninstall_removes_only_the_apps_folder() {
         let tmp = TempDir::new();
-        let dirs = Dirs { data: tmp.path().join("data"), downloads: tmp.path().join("dl") };
+        let dirs = test_dirs(&tmp);
         let folder = dirs.apps().join("prism");
         std::fs::create_dir_all(&folder).expect("mkdir");
         std::fs::write(folder.join("x"), b"x").expect("write");
@@ -594,12 +690,12 @@ mod tests {
     #[tokio::test]
     async fn unsafe_requests_fail_before_anything_is_written() {
         let tmp = TempDir::new();
-        let dirs = Dirs { data: tmp.path().join("data"), downloads: tmp.path().join("dl") };
+        let dirs = test_dirs(&tmp);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut insecure = asset(AssetKind::AppImage);
         insecure.url = "http://x.org/a.AppImage".into();
-        assert!(run_install("prism", None, &insecure, &dirs, &tx).await.is_err());
-        assert!(run_install("../x", None, &asset(AssetKind::AppImage), &dirs, &tx).await.is_err());
+        assert!(run_install(&meta("prism"), None, &insecure, &dirs, &tx).await.is_err());
+        assert!(run_install(&meta("../x"), None, &asset(AssetKind::AppImage), &dirs, &tx).await.is_err());
         assert!(!dirs.data.exists());
     }
 }

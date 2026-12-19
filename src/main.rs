@@ -15,6 +15,7 @@ mod app;
 mod app_tests;
 mod builtin;
 mod cache;
+mod desktop;
 mod flathub;
 mod flatpak;
 mod images;

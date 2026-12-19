@@ -43,7 +43,13 @@ fn rig_on(tmp: TempDir, settings: Settings) -> Rig {
     let env = Env {
         settings_file: tmp.path().join("settings.json"),
         cache: Cache::new(tmp.path().join("cache")),
-        dirs: Dirs { data: tmp.path().join("data"), downloads: tmp.path().join("downloads") },
+        dirs: Dirs {
+            data: tmp.path().join("data"),
+            downloads: tmp.path().join("downloads"),
+            share: tmp.path().join("share"),
+            system_share: Vec::new(),
+            refresh_menu: false,
+        },
         system: Lookup::new([tmp.path().join("usr/bin")], []),
         arch: "x86_64",
         update_dir: tmp.path().join("update"),

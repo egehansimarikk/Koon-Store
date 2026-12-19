@@ -323,7 +323,14 @@ How downloads are handled:
   start it; without it the app installs but has no Open button.
 - **rpm:** after an explicit confirmation it is only *downloaded* to your
   Downloads folder. Kōon Store never installs system packages.
-- Older versions are removed after a new one is in place. Uninstall removes the folder.
+- **Application menu:** an AppImage, or an archive with a program, gets
+  `applications/<name>.desktop` and an icon under `icons/hicolor/` in
+  `$XDG_DATA_HOME` (`~/.local/share`). The release's own `.desktop` file is used
+  when valid, with `Exec=` and `Icon=` rewritten to absolute paths. The store
+  only changes entries it wrote; another working launcher of the same name is
+  left alone, and a broken one is kept as `<name>.desktop.orig`.
+- Older versions are removed after a new one is in place. Uninstall removes the
+  folder, the menu entry and the icon.
 
 ## Known limits
 

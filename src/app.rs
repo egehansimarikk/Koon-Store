@@ -20,6 +20,7 @@ use slint::{Rgba8Pixel, SharedPixelBuffer};
 
 use crate::builtin;
 use crate::cache::{Cache, Fresh};
+use crate::desktop::Meta;
 use crate::flathub::{self, Apps};
 use crate::flatpak::{self, Availability, Flathub, FlatpakError, InstalledApp, Op, Scope, Update};
 use crate::images;
@@ -301,6 +302,8 @@ pub enum Message {
     DetailLoaded(AppKey, Box<Result<AppEntry, flathub::FlathubError>>),
     FlatpakProbed(Flathub),
     SystemApps(SystemApps),
+    /// Missing menu entries have been added.
+    MenuRepaired,
     InstalledLoaded(Scope, Result<Vec<InstalledApp>, FlatpakError>),
     UpdatesLoaded(Scope, Result<Vec<Update>, FlatpakError>),
     Palette(ThemePalette),
@@ -425,6 +428,7 @@ impl App {
             Task::run(koon_ipc::palette::updates(), Message::Palette),
             app.load_cache_size(),
             Task::perform(self_update::detect(), Message::InstallDetected),
+            app.repair_menu(),
         ];
         // Off the UI thread, quietly, and only if the user did not switch it off.
         if app.settings.check_updates {
@@ -499,6 +503,19 @@ impl App {
     fn load_system(&self) -> Task<Message> {
         let lookup = self.env.system.clone();
         Task::perform(async move { system_apps::identify(lookup.find()).await }, Message::SystemApps)
+    }
+
+    /// Installed Kōon apps without a menu entry (installed by an older store).
+    fn repair_menu(&self) -> Task<Message> {
+        let lang = self.shared.lang();
+        let apps = self.registry.apps.iter().map(|app| {
+            let meta = match builtin::find(&app.id) {
+                Some(spec) => Meta { id: app.id.clone(), ..Meta::of(&builtin::offline_entry(spec, lang)) },
+                None => Meta::of(&AppEntry { id: app.id.clone(), name: app.id.clone(), ..AppEntry::default() }),
+            };
+            (meta, app.clone())
+        });
+        Task::perform(install::repair_menu(self.env.dirs.clone(), apps.collect()), |()| Message::MenuRepaired)
     }
 
     fn load_cache_size(&self) -> Task<Message> {
@@ -1249,6 +1266,7 @@ impl App {
                     self.show_toast(Kind::Err, text)
                 }
             },
+            Message::MenuRepaired => Task::none(),
             Message::CacheSize(size) => {
                 self.cache_size = Some(size);
                 Task::none()
