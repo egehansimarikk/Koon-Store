@@ -94,9 +94,13 @@ impl From<SysError> for FlatpakError {
     }
 }
 
-/// The command to add Flathub for the user, for the message that explains it.
-pub const ADD_FLATHUB_COMMAND: &str =
-    "flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo";
+/// The command to add Flathub for `scope`, for the message that explains it.
+pub fn add_flathub_command(scope: Scope) -> String {
+    format!(
+        "flatpak remote-add --if-not-exists {} flathub https://dl.flathub.org/repo/flathub.flatpakrepo",
+        scope.flag()
+    )
+}
 
 // --- parsing of listings ---
 
@@ -203,19 +207,60 @@ async fn query(args: &[&str], timeout: Duration) -> Result<String, FlatpakError>
     if out.success() { Ok(out.stdout) } else { Err(FlatpakError::Failed(out.detail().to_owned())) }
 }
 
-/// Whether `flatpak` and Flathub can be used for `scope`.
-pub async fn availability(scope: Scope) -> Availability {
+/// Which installations Flathub is set up in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flathub {
+    /// `flatpak` is not installed.
+    NoFlatpak,
+    Remotes {
+        user: bool,
+        system: bool,
+    },
+}
+
+impl Flathub {
+    pub fn from_remotes(remotes: &[Remote]) -> Self {
+        Self::Remotes { user: flathub_enabled(remotes, Scope::User), system: flathub_enabled(remotes, Scope::System) }
+    }
+
+    pub fn has(self, scope: Scope) -> bool {
+        match self {
+            Self::NoFlatpak => false,
+            Self::Remotes { user, system } => match scope {
+                Scope::User => user,
+                Scope::System => system,
+            },
+        }
+    }
+
+    pub fn availability(self, scope: Scope) -> Availability {
+        match self {
+            Self::NoFlatpak => Availability::Missing,
+            _ if self.has(scope) => Availability::Ready,
+            _ => Availability::NoFlathub,
+        }
+    }
+
+    /// The scope to use: what the user saved, else the system's when Flathub is
+    /// set up only there, else the user's own (no password prompts).
+    pub fn scope(self, saved: Option<Scope>) -> Scope {
+        saved.unwrap_or(if self.has(Scope::System) && !self.has(Scope::User) { Scope::System } else { Scope::User })
+    }
+}
+
+/// Looks at the remotes of both installations.
+pub async fn probe() -> Flathub {
+    let none = Flathub::Remotes { user: false, system: false };
     if koon_sys::which("flatpak").is_none() {
-        return Availability::Missing;
+        return Flathub::NoFlatpak;
     }
     match query(&["remotes", "--columns=name,options"], QUERY_TIMEOUT).await {
-        Ok(output) if flathub_enabled(&parse_remotes(&output), scope) => Availability::Ready,
-        Ok(_) => Availability::NoFlathub,
-        Err(FlatpakError::Missing) => Availability::Missing,
+        Ok(output) => Flathub::from_remotes(&parse_remotes(&output)),
+        Err(FlatpakError::Missing) => Flathub::NoFlatpak,
         // It runs but fails: nothing is gained by pretending it works.
         Err(FlatpakError::Failed(why)) => {
             tracing::warn!("flatpak remotes failed: {why}");
-            Availability::NoFlathub
+            none
         }
     }
 }
@@ -566,6 +611,42 @@ mod tests {
         assert!(flathub_enabled(&parse_remotes("flathub\t\n"), Scope::User));
         assert!(!flathub_enabled(&parse_remotes("fedora\tsystem\n"), Scope::System));
         assert!(!flathub_enabled(&parse_remotes(""), Scope::User));
+    }
+
+    fn probed(remotes: &str) -> Flathub {
+        Flathub::from_remotes(&parse_remotes(remotes))
+    }
+
+    #[test]
+    fn flathub_only_for_the_user_keeps_the_users_scope() {
+        let flathub = probed("flathub\tuser\nfedora\tsystem,oci\n");
+        assert_eq!(flathub.scope(None), Scope::User);
+        assert_eq!(flathub.availability(Scope::User), Availability::Ready);
+    }
+
+    #[test]
+    fn flathub_only_system_wide_selects_the_system_scope() {
+        let flathub = probed("flathub\tsystem\n");
+        assert_eq!(flathub.scope(None), Scope::System);
+        assert_eq!(flathub.availability(Scope::System), Availability::Ready);
+    }
+
+    #[test]
+    fn flathub_in_both_or_neither_keeps_the_users_scope() {
+        assert_eq!(probed("flathub\tsystem\nflathub\tuser\n").scope(None), Scope::User);
+        assert_eq!(probed("").scope(None), Scope::User);
+        assert_eq!(Flathub::NoFlatpak.scope(None), Scope::User);
+        assert_eq!(Flathub::NoFlatpak.availability(Scope::User), Availability::Missing);
+        // A disabled user remote does not count.
+        assert_eq!(probed("flathub\tuser,disabled\nflathub\tsystem\n").scope(None), Scope::System);
+    }
+
+    #[test]
+    fn a_saved_scope_is_never_overridden() {
+        let system_only = probed("flathub\tsystem\n");
+        assert_eq!(system_only.scope(Some(Scope::User)), Scope::User);
+        assert_eq!(system_only.availability(Scope::User), Availability::NoFlathub);
+        assert_eq!(probed("flathub\tuser\n").scope(Some(Scope::System)), Scope::System);
     }
 
     #[test]

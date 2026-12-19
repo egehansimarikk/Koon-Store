@@ -36,7 +36,8 @@ export global StoreIcons {
 
 // --- data the Rust side fills in ---
 
-// `source`: 0 Kōon, 1 Flathub. `action`: 0 get, 1 installed, 2 update, 3 working.
+// `source`: 0 Kōon, 1 Flathub. `action`: 0 get, 1 installed, 2 update, 3 working,
+// 4 not available, 5 open.
 export struct AppRow {
     key: string,
     name: string,
@@ -60,6 +61,7 @@ export struct InstalledRow {
     icon: image,
     can-update: bool,
     can-open: bool,
+    can-uninstall: bool,
     busy: bool,
     progress: float,
     indeterminate: bool,
@@ -164,13 +166,13 @@ export component Chip inherits Rectangle {
 }
 
 // The quick action of a card. Install and Update are the accent; the rest is tonal.
-// `action`: 0 get, 1 installed, 2 update, 3 working.
+// `action`: 0 get, 1 installed, 2 update, 3 working, 4 not available, 5 open.
 export component StatusPill inherits Rectangle {
     in property <int> action;
     in property <string> text;
     callback clicked();
     property <bool> strong: root.action == 0 || root.action == 2;
-    property <bool> live: root.action == 0 || root.action == 2;
+    property <bool> live: root.action == 0 || root.action == 2 || root.action == 5;
     height: 32px;
     min-width: 84px;
     horizontal-stretch: 0;
@@ -627,7 +629,7 @@ export component InstalledItem inherits Rectangle {
                     clicked => { root.launch(); }
                 }
             }
-            if !root.data.busy: Center {
+            if !root.data.busy && root.data.can-uninstall: Center {
                 IconButton {
                     icon: StoreIcons.delete;
                     label: Strings.t("action.uninstall") + " " + root.data.name;

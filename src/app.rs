@@ -21,7 +21,7 @@ use slint::{Rgba8Pixel, SharedPixelBuffer};
 use crate::builtin;
 use crate::cache::{Cache, Fresh};
 use crate::flathub::{self, Apps};
-use crate::flatpak::{self, Availability, FlatpakError, InstalledApp, Op, Scope, Update};
+use crate::flatpak::{self, Availability, Flathub, FlatpakError, InstalledApp, Op, Scope, Update};
 use crate::images;
 use crate::install::{self, Dirs, InstalledKoon, Registry};
 use crate::koon_manifest::{self, Loaded, ManifestError};
@@ -33,6 +33,7 @@ use crate::net::NetError;
 use crate::self_update::{self, Button, CheckError, Checked, Report};
 use crate::settings::{Accent, Settings, ThemeMode};
 use crate::strings::{tf, tr};
+use crate::system_apps::{self, Lookup, SystemApp, SystemApps};
 
 /// How long a message stays on screen.
 const TOAST_TIME: Duration = Duration::from_secs(6);
@@ -224,6 +225,8 @@ pub struct Env {
     pub settings_file: PathBuf,
     pub cache: Cache,
     pub dirs: Dirs,
+    /// Where the system's own copies of the Kōon apps are looked for.
+    pub system: Lookup,
     /// `x86_64`, `aarch64`.
     pub arch: &'static str,
     /// Where an update of the store itself is downloaded to.
@@ -232,10 +235,12 @@ pub struct Env {
 
 impl Env {
     pub fn standard() -> Self {
+        let dirs = Dirs::standard();
         Self {
             settings_file: Settings::file(),
             cache: Cache::standard(),
-            dirs: Dirs::standard(),
+            system: Lookup::standard(&dirs.data),
+            dirs,
             arch: std::env::consts::ARCH,
             update_dir: koon_sys::cache_dir().join("koon-store/self-update"),
         }
@@ -294,7 +299,8 @@ pub enum Message {
     SearchDue(u64),
     SearchLoaded(u64, Result<Apps, flathub::FlathubError>),
     DetailLoaded(AppKey, Box<Result<AppEntry, flathub::FlathubError>>),
-    Availability(Availability),
+    FlatpakProbed(Flathub),
+    SystemApps(SystemApps),
     InstalledLoaded(Scope, Result<Vec<InstalledApp>, FlatpakError>),
     UpdatesLoaded(Scope, Result<Vec<Update>, FlatpakError>),
     Palette(ThemePalette),
@@ -341,6 +347,12 @@ pub struct App {
     pub(crate) popular: Load<Vec<AppEntry>>,
     pub(crate) category: Option<(String, Load<Vec<AppEntry>>)>,
     pub(crate) availability: Option<Availability>,
+    /// The Flatpak installation in use: the saved one, else the detected one.
+    pub(crate) scope: Scope,
+    /// Where Flathub is set up, once `flatpak` has said.
+    pub(crate) flathub: Option<Flathub>,
+    /// The Kōon apps that are part of the system.
+    pub(crate) system: SystemApps,
     pub(crate) flatpak_installed: Load<Vec<InstalledApp>>,
     pub(crate) flatpak_updates: Vec<Update>,
     pub(crate) registry: Registry,
@@ -367,6 +379,10 @@ impl App {
         let lang = Lang::detect();
         let shared = shared_for(&settings, &wallpaper, lang);
         let registry = Registry::load(&env.dirs.registry_file());
+        // A few file checks, done at once so that no card ever offers to install
+        // what the system already has.
+        let system = env.system.find();
+        let scope = settings.scope.unwrap_or_default();
         let mut app = Self {
             env,
             settings,
@@ -382,6 +398,9 @@ impl App {
             popular: Load::Loading,
             category: None,
             availability: None,
+            scope,
+            flathub: None,
+            system,
             flatpak_installed: Load::Loading,
             flatpak_updates: Vec::new(),
             registry,
@@ -402,6 +421,7 @@ impl App {
             app.load_manifest(Fresh::Use),
             app.load_popular(Fresh::Use),
             app.load_flatpak(),
+            Task::perform(system_apps::identify(app.system.clone()), Message::SystemApps),
             Task::run(koon_ipc::palette::updates(), Message::Palette),
             app.load_cache_size(),
             Task::perform(self_update::detect(), Message::InstallDetected),
@@ -450,19 +470,35 @@ impl App {
         )
     }
 
-    /// Whether `flatpak` and Flathub are usable, what is installed and what has an update.
+    /// Where Flathub is set up; what is installed and what has an update follow,
+    /// once the scope is known (see [`Self::flatpak_probed`]).
     fn load_flatpak(&self) -> Task<Message> {
-        let scope = self.settings.scope;
+        Task::perform(flatpak::probe(), Message::FlatpakProbed)
+    }
+
+    fn load_installed(&self) -> Task<Message> {
+        let scope = self.scope;
+        Task::perform(flatpak::list_installed(scope), move |r| Message::InstalledLoaded(scope, r))
+    }
+
+    fn flatpak_probed(&mut self, flathub: Flathub) -> Task<Message> {
+        let scope = flathub.scope(self.settings.scope);
+        if scope != self.scope {
+            self.scope = scope;
+            self.flatpak_installed = Load::Loading;
+            self.flatpak_updates.clear();
+        }
+        self.flathub = Some(flathub);
+        self.availability = Some(flathub.availability(scope));
         Task::batch([
-            Task::perform(flatpak::availability(scope), Message::Availability),
             self.load_installed(),
             Task::perform(flatpak::list_updates(scope), move |r| Message::UpdatesLoaded(scope, r)),
         ])
     }
 
-    fn load_installed(&self) -> Task<Message> {
-        let scope = self.settings.scope;
-        Task::perform(flatpak::list_installed(scope), move |r| Message::InstalledLoaded(scope, r))
+    fn load_system(&self) -> Task<Message> {
+        let lookup = self.env.system.clone();
+        Task::perform(async move { system_apps::identify(lookup.find()).await }, Message::SystemApps)
     }
 
     fn load_cache_size(&self) -> Task<Message> {
@@ -574,13 +610,18 @@ impl App {
                 flatpak_id: Some(a.id.clone()),
                 ..AppEntry::default()
             }),
-            AppSource::Koon => self.registry.get(&key.id).map(|a| AppEntry {
-                id: a.id.clone(),
-                source: Some(AppSource::Koon),
-                name: a.id.clone(),
-                version: a.version.clone(),
-                ..AppEntry::default()
-            }),
+            AppSource::Koon => match self.registry.get(&key.id) {
+                Some(a) => Some(AppEntry {
+                    id: a.id.clone(),
+                    source: Some(AppSource::Koon),
+                    name: a.id.clone(),
+                    version: a.version.clone(),
+                    ..AppEntry::default()
+                }),
+                None => builtin::find(&key.id)
+                    .filter(|spec| self.system.contains_key(spec.id))
+                    .map(|spec| builtin::offline_entry(spec, self.shared.lang())),
+            },
         }
     }
 
@@ -600,6 +641,15 @@ impl App {
         self.flatpak_updates.iter().find(|u| u.id == id)
     }
 
+    /// The system's copy of `entry`, when that is what the store shows: a copy
+    /// the store installed itself comes first, so it can be removed.
+    pub(crate) fn system_copy(&self, entry: &AppEntry) -> Option<&SystemApp> {
+        if entry.source() != AppSource::Koon || self.registry.get(&entry.id).is_some() {
+            return None;
+        }
+        builtin::find(&entry.id).and_then(|spec| self.system.get(spec.id))
+    }
+
     /// What is installed of `entry` and whether a newer version is known.
     pub(crate) fn install_state(&self, entry: &AppEntry) -> (InstallState, Option<String>) {
         if entry.source() == AppSource::Koon
@@ -607,6 +657,10 @@ impl App {
         {
             let info = InstalledInfo { version: app.version.clone(), update: None };
             return (koon_state(Some(&info), entry.version.as_deref()), app.version.clone());
+        }
+        // The system updates its own copy; there is nothing to offer here.
+        if let Some(app) = self.system_copy(entry) {
+            return (InstallState::Installed, app.version.clone());
         }
         match self.flatpak_id_of(entry).and_then(|id| self.flatpak_info(id)) {
             Some(app) if self.flatpak_update(&app.id).is_some() => (InstallState::UpdateAvailable, app.version.clone()),
@@ -617,10 +671,15 @@ impl App {
 
     /// How `entry` would be installed here, or why it cannot be.
     pub(crate) fn install_route(&self, entry: &AppEntry) -> Result<Backend, &'static str> {
+        if self.system_copy(entry).is_some() {
+            return Err("toast.system_app");
+        }
         let flatpak = |id: &str| match &self.availability {
+            // Until flatpak has answered, the scope is not yet known.
+            None if self.settings.scope.is_none() => Err("toast.flatpak_checking"),
             Some(Availability::Missing) => Err("toast.no_flatpak"),
             Some(Availability::NoFlathub) => Err("toast.no_flathub"),
-            _ => Ok(Backend::Flatpak { id: id.to_owned(), scope: self.settings.scope }),
+            _ => Ok(Backend::Flatpak { id: id.to_owned(), scope: self.scope }),
         };
         match entry.source() {
             AppSource::Flathub => flatpak(&entry.id),
@@ -634,13 +693,16 @@ impl App {
         }
     }
 
-    /// How an installed `entry` is removed.
-    fn removal_route(&self, entry: &AppEntry) -> Option<Backend> {
+    /// How an installed `entry` is removed; `None` when the store does not remove it.
+    pub(crate) fn removal_route(&self, entry: &AppEntry) -> Option<Backend> {
         if entry.source() == AppSource::Koon && self.registry.get(&entry.id).is_some() {
             return Some(Backend::Koon(None));
         }
+        if self.system_copy(entry).is_some() {
+            return None;
+        }
         let id = self.flatpak_id_of(entry)?;
-        self.flatpak_info(id).map(|_| Backend::Flatpak { id: id.to_owned(), scope: self.settings.scope })
+        self.flatpak_info(id).map(|_| Backend::Flatpak { id: id.to_owned(), scope: self.scope })
     }
 
     /// The task that is queued or running for `key`.
@@ -840,6 +902,8 @@ impl App {
         match self.install_state(&entry).0 {
             InstallState::NotInstalled => self.request_install(entry, TaskKind::Install),
             InstallState::UpdateAvailable => self.request_update(entry),
+            // The card of a system copy has "Open" where others have "Install".
+            InstallState::Installed if self.system_copy(&entry).is_some() => self.launch(key),
             InstallState::Installed => Task::none(),
         }
     }
@@ -848,9 +912,12 @@ impl App {
         if self.registry.get(&entry.id).is_some() && entry.source() == AppSource::Koon {
             return self.request_install(entry, TaskKind::Update);
         }
+        if self.system_copy(&entry).is_some() {
+            return Task::none();
+        }
         match self.flatpak_id_of(&entry).map(str::to_owned) {
             Some(id) => {
-                let backend = Backend::Flatpak { id, scope: self.settings.scope };
+                let backend = Backend::Flatpak { id, scope: self.scope };
                 self.enqueue(&entry, TaskKind::Update, backend)
             }
             None => Task::none(),
@@ -867,13 +934,19 @@ impl App {
 
     fn launch(&mut self, key: &AppKey) -> Task<Message> {
         let Some(entry) = self.find_entry(key) else { return Task::none() };
-        let result = match self.removal_route(&entry) {
-            Some(Backend::Koon(_)) => match self.registry.get(&entry.id) {
+        let system = self.system_copy(&entry).map(|app| InstalledKoon {
+            id: entry.id.clone(),
+            version: app.version.clone(),
+            exec: Some(app.exec.clone()),
+        });
+        let result = match (system, self.removal_route(&entry)) {
+            (Some(app), _) => install::launch(&app),
+            (None, Some(Backend::Koon(_))) => match self.registry.get(&entry.id) {
                 Some(app) => install::launch(app),
                 None => Err("not installed".to_owned()),
             },
-            Some(Backend::Flatpak { id, .. }) => flatpak::launch(&id),
-            None => Err("not installed".to_owned()),
+            (None, Some(Backend::Flatpak { id, .. })) => flatpak::launch(&id),
+            (None, None) => Err("not installed".to_owned()),
         };
         match result {
             Ok(()) => Task::none(),
@@ -1040,10 +1113,15 @@ impl App {
             },
             Message::SetScope(index) => {
                 let scope = if index == 1 { Scope::System } else { Scope::User };
-                if scope == self.settings.scope {
+                if self.settings.scope == Some(scope) {
                     return Task::none();
                 }
-                self.settings.scope = scope;
+                // Choosing the detected scope saves it as the user's own choice.
+                self.settings.scope = Some(scope);
+                if scope == self.scope {
+                    return self.save_settings();
+                }
+                self.scope = scope;
                 self.availability = None;
                 self.flatpak_installed = Load::Loading;
                 self.flatpak_updates.clear();
@@ -1100,12 +1178,13 @@ impl App {
                 self.popular = apps_load(result);
                 self.want_icons()
             }
-            Message::Availability(availability) => {
-                self.availability = Some(availability);
-                Task::none()
+            Message::FlatpakProbed(flathub) => self.flatpak_probed(flathub),
+            Message::SystemApps(found) => {
+                self.system = found;
+                self.want_icons()
             }
             Message::InstalledLoaded(scope, result) => {
-                if scope != self.settings.scope {
+                if scope != self.scope {
                     return Task::none();
                 }
                 self.flatpak_installed = match result {
@@ -1116,7 +1195,7 @@ impl App {
                 self.want_icons()
             }
             Message::UpdatesLoaded(scope, result) => {
-                if scope == self.settings.scope {
+                if scope == self.scope {
                     self.flatpak_updates = result.unwrap_or_default();
                 }
                 Task::none()
@@ -1199,7 +1278,7 @@ impl App {
         self.search_text.clear();
         self.search_gen += 1;
         match page {
-            Page::Installed => self.load_flatpak(),
+            Page::Installed => Task::batch([self.load_flatpak(), self.load_system()]),
             Page::Settings => self.load_cache_size(),
             _ => Task::none(),
         }
@@ -1307,6 +1386,7 @@ impl App {
             self.load_manifest(Fresh::Reload),
             self.load_popular(Fresh::Reload),
             self.load_flatpak(),
+            self.load_system(),
             // Quiet: a saved answer under a minute old is reused.
             self.check_updates(Fresh::Reload, false),
         ];
@@ -1460,7 +1540,7 @@ impl App {
             Some(Confirm::Package(key)) => {
                 let Some(entry) = self.find_entry(&key) else { return Task::none() };
                 match entry.pick_asset(self.env.arch).cloned() {
-                    Some(asset) if self.active_job(&key).is_none() => {
+                    Some(asset) if self.active_job(&key).is_none() && self.system_copy(&entry).is_none() => {
                         self.enqueue(&entry, TaskKind::Install, Backend::Koon(Some(asset)))
                     }
                     _ => Task::none(),

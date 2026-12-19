@@ -69,6 +69,10 @@ pub struct Builtin {
     /// at once and without a network.
     pub icon: &'static [u8],
     pub exec: Exec,
+    /// The programs a system-wide copy puts on `PATH` (see `system_apps.rs`).
+    pub commands: &'static [&'static str],
+    /// The `rpm` packages that may own them; empty: any.
+    pub packages: &'static [&'static str],
 }
 
 /// The Kōon apps, in the order the store lists them.
@@ -81,6 +85,8 @@ pub const APPS: [Builtin; 6] = [
         categories: &["Network", "WebBrowser"],
         icon: include_bytes!("../assets/apps/prism.png"),
         exec: Exec::InFolder("prism"),
+        commands: &["prism"],
+        packages: &["prism"],
     },
     Builtin {
         id: "neiro",
@@ -90,6 +96,8 @@ pub const APPS: [Builtin; 6] = [
         categories: &["AudioVideo", "Music"],
         icon: include_bytes!("../assets/apps/neiro.png"),
         exec: Exec::InFolder("neiro"),
+        commands: &["neiro"],
+        packages: &["neiro"],
     },
     Builtin {
         id: "nocturne",
@@ -100,6 +108,8 @@ pub const APPS: [Builtin; 6] = [
         icon: include_bytes!("../assets/apps/nocturne.png"),
         // The launcher the project's own desktop file starts.
         exec: Exec::InFolder("nocturne-deezer"),
+        commands: &["nocturne-deezer"],
+        packages: &["nocturne-deezer"],
     },
     Builtin {
         id: "koondsp",
@@ -110,6 +120,8 @@ pub const APPS: [Builtin; 6] = [
         icon: include_bytes!("../assets/apps/koondsp.png"),
         // Its tarball is a `/usr` tree, not a folder of its own.
         exec: Exec::Path("usr/bin/koondsp-ui"),
+        commands: &["koondsp-ui"],
+        packages: &["koondsp"],
     },
     Builtin {
         id: "koon-notes",
@@ -119,6 +131,8 @@ pub const APPS: [Builtin; 6] = [
         categories: &["Office"],
         icon: include_bytes!("../assets/apps/koon-notes.png"),
         exec: Exec::InFolder("koon-notes"),
+        commands: &["koon-notes"],
+        packages: &["koon-notes"],
     },
     Builtin {
         id: "koon-apps",
@@ -129,6 +143,8 @@ pub const APPS: [Builtin; 6] = [
         icon: include_bytes!("../assets/apps/koon-apps.png"),
         // The suite's hub; the other programs sit next to it in `bin/`.
         exec: Exec::InFolder("bin/koon-hub"),
+        commands: &["koon-hub"],
+        packages: &[],
     },
 ];
 
@@ -170,6 +186,16 @@ impl Builtin {
         };
         safe_relative(&path).then_some(path)
     }
+}
+
+/// The built-in app a manifest's `id` means, if any.
+pub fn find(id: &str) -> Option<&'static Builtin> {
+    APPS.iter().find(|app| app.is_called(id))
+}
+
+/// The entry of a built-in app when no list has it: no version, no downloads.
+pub fn offline_entry(spec: &Builtin, lang: Lang) -> AppEntry {
+    entry(spec, lang, None)
 }
 
 // --- one release ---

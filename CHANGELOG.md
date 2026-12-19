@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-19
+
+### Added
+
+- Kōon apps that are already installed system-wide (preinstalled on Kōon OS, or by a package
+  manager) show as installed, labelled "System", with **Open** instead of Install. Kōon Store never
+  updates or removes them.
+
+### Fixed
+
+- Flathub no longer appears to be missing where it is only set up system-wide: until you choose a
+  Flatpak scope yourself, the store uses the system installation there.
+- If Flathub is only set up in the installation you did not choose, the banner says so instead of
+  calling it missing, and its `flatpak remote-add` command matches your scope.
+
+### Changed
+
+- `settings.json` only holds `flatpak_scope` once you choose one. A `"user"` saved by 0.1.x was
+  written without being chosen, so it is detected again.
+
 ## [0.1.1] - 2026-12-19
 
 ### Changed
@@ -51,6 +71,7 @@ Initial MVP.
 - `koon-m3` pinned as a git dependency (`egehansimarikk/koon-apps`, tag `v0.2.1`).
 - CI and release workflows; `.deb`, `.rpm` and portable `.tar.gz` packages.
 
-[Unreleased]: https://github.com/egehansimarikk/Koon-Store/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/egehansimarikk/Koon-Store/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/egehansimarikk/Koon-Store/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/egehansimarikk/Koon-Store/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/egehansimarikk/Koon-Store/releases/tag/v0.1.0

@@ -16,7 +16,7 @@ import {
 export { AccentRow, AppRow, CategoryRow, InstalledRow, Kind, Preferences, Strings, TaskRow, Theme, Tr }
 
 // What the detail page shows. `action`: 0 get, 1 installed, 2 update, 3 working,
-// 4 not available here.
+// 4 not available here, 5 part of the system (only "Open").
 export struct Detail {
     key: string,
     name: string,
@@ -36,6 +36,8 @@ export struct Detail {
     status: string,
     can-open: bool,
     can-uninstall: bool,
+    // Part of the system: the store does not update or remove it.
+    system: bool,
     can-cancel: bool,
     has-website: bool,
     notice: string,
@@ -93,6 +95,8 @@ export global Store {
     in property <int> theme-index;
     in property <[AccentRow]> accents;
     in property <int> scope-index;
+    // Why the scope was picked, when the store picked it.
+    in property <string> scope-note;
     in-out property <string> manifest-url;
     // True when the user has saved an address of their own.
     in property <bool> manifest-custom;
@@ -463,6 +467,7 @@ component SettingsPage inherits Page {
             }
         }
         Caption { text: Strings.t("settings.scope_hint"); }
+        if Store.scope-note != "": Caption { text: Store.scope-note; }
         Caption { text: Store.flatpak-text; }
     }
 
@@ -591,6 +596,7 @@ component DetailPage inherits Page {
                 spacing: 8px;
                 alignment: start;
                 Center { SourceBadge { source: Store.detail.source; } }
+                if Store.detail.system: Center { Chip { text: Strings.t("app.system"); } }
                 if Store.detail.version != "": Center { Chip { text: Store.detail.version; } }
                 if Store.detail.license != "": Center { Chip { text: Store.detail.license; } }
             }

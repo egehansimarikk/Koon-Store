@@ -25,6 +25,7 @@ mod net;
 mod self_update;
 mod settings;
 mod strings;
+mod system_apps;
 mod view;
 mod worker;
 

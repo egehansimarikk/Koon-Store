@@ -101,7 +101,9 @@ apps, `flatpak` with the `flathub` remote:
 flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 ```
 
-The store tells you in a banner when either is missing, and browsing still works.
+Flathub set up system-wide works too: until you choose a scope in Settings, the store uses the
+installation Flathub is in (yours, if it is in both). The store tells you in a banner when
+`flatpak` or Flathub is missing, and browsing still works.
 
 ## Updating Kōon Store
 
@@ -184,7 +186,7 @@ Stored in `$XDG_CONFIG_HOME/koon-store/settings.json` (usually
 | --- | --- |
 | `theme` | `system`, `light`, `dark` |
 | `accent` | `system` (wallpaper), `blue`, `violet`, `teal`, `green`, `amber`, `coral`, `slate` |
-| `flatpak_scope` | `user` (default) or `system` |
+| `flatpak_scope` | `user` or `system`. Absent until you choose: then `system` if Flathub is set up only system-wide, else `user` |
 | `manifest_url` | optional address of your own manifest; empty (the default) uses the [default list](#where-the-kōon-apps-come-from) |
 | `check_updates` | `true` (default) or `false`: look for a new Kōon Store on start. "Check now" and Ctrl+R still work |
 
@@ -234,6 +236,16 @@ check on.
 Answers are cached for 15 minutes in `$XDG_CACHE_HOME/koon-store/api/`. If a
 server cannot be reached, the last saved answer is shown and marked old; for the
 hosted manifest, GitHub is tried first.
+
+## Kōon apps that are part of the system
+
+A Kōon app that is already installed system-wide, such as the ones preinstalled on Kōon OS, shows
+as installed with a **System** label and an **Open** button. The store does not install a second
+copy, and never updates or removes the system's. It looks for `prism`, `neiro`, `nocturne-deezer`,
+`koondsp-ui`, `koon-notes` and `koon-hub` (the Kōon Suite) in `/usr/bin`, `/usr/local/bin`, `/bin`
+and `PATH`, ignoring everything in your home folder. Where there is `rpm`, the owning package gives
+the version, and a program of the same name from another package is ignored. If you also installed
+a copy from the store, that one is shown, so you can remove it.
 
 ## `apps-manifest.json`
 

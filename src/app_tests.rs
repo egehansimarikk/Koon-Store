@@ -10,12 +10,13 @@ use slint::{ComponentHandle, Model};
 use crate::app::{App, Env, Launch, Message};
 use crate::cache::{Cache, testutil::TempDir};
 use crate::flathub::Apps;
-use crate::flatpak::{self, Availability, InstalledApp, Scope, Update};
+use crate::flatpak::{self, Flathub, InstalledApp, Scope, Update};
 use crate::install::{self, Dirs, InstalledKoon};
 use crate::koon_manifest::{Loaded, Manifest, ManifestError};
 use crate::models::{AppEntry, AppSource, Asset, AssetKind, TaskPhase};
 use crate::net::NetError;
 use crate::settings::{Accent, Settings};
+use crate::system_apps::Lookup;
 use crate::{Store, Theme, view};
 
 struct Rig {
@@ -24,11 +25,26 @@ struct Rig {
 }
 
 fn rig_with(settings: Settings) -> Rig {
+    rig_on(TempDir::new(), settings)
+}
+
+/// A machine whose system has `programs` (links to `true`, so starting one does nothing).
+fn rig_with_system(programs: &[&str]) -> Rig {
     let tmp = TempDir::new();
+    let bin = tmp.path().join("usr/bin");
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    for name in programs {
+        std::os::unix::fs::symlink("/usr/bin/true", bin.join(name)).expect("link");
+    }
+    rig_on(tmp, Settings::default())
+}
+
+fn rig_on(tmp: TempDir, settings: Settings) -> Rig {
     let env = Env {
         settings_file: tmp.path().join("settings.json"),
         cache: Cache::new(tmp.path().join("cache")),
         dirs: Dirs { data: tmp.path().join("data"), downloads: tmp.path().join("downloads") },
+        system: Lookup::new([tmp.path().join("usr/bin")], []),
         arch: "x86_64",
         update_dir: tmp.path().join("update"),
     };
@@ -70,7 +86,7 @@ impl Rig {
     }
 
     fn flatpak_ready(&mut self) {
-        self.send(Message::Availability(Availability::Ready));
+        self.send(Message::FlatpakProbed(Flathub::Remotes { user: true, system: false }));
     }
 
     fn manifest(&mut self, apps: Vec<AppEntry>) {
@@ -305,7 +321,7 @@ fn a_task_can_be_cancelled_while_running_or_waiting() {
 #[test]
 fn without_flatpak_nothing_is_queued_and_the_user_is_told() {
     let mut rig = rig();
-    rig.send(Message::Availability(Availability::Missing));
+    rig.send(Message::FlatpakProbed(Flathub::NoFlatpak));
     rig.popular(vec![flathub_app("org.a.One", "One")]);
     assert_eq!(rig.store().get_flatpak_state(), 1);
     assert!(rig.store().get_flatpak_text().contains("Flatpak is not installed"));
@@ -316,7 +332,7 @@ fn without_flatpak_nothing_is_queued_and_the_user_is_told() {
     assert_eq!(rig.ui.app.statuses().count(), 0);
     assert_eq!(rig.toast(), (true, "Flatpak is not installed.".into()));
 
-    rig.send(Message::Availability(Availability::NoFlathub));
+    rig.send(Message::FlatpakProbed(Flathub::Remotes { user: false, system: false }));
     assert_eq!(rig.store().get_flatpak_state(), 2);
     assert!(rig.store().get_flatpak_text().contains("flatpak remote-add"));
 }
@@ -673,13 +689,106 @@ fn changing_the_flatpak_scope_asks_flatpak_again() {
     rig.flatpak_ready();
     rig.send(Message::InstalledLoaded(Scope::User, Ok(vec![installed("org.a.One", "One")])));
     rig.send(Message::SetScope(1));
-    assert_eq!(rig.ui.app.settings.scope, Scope::System);
+    assert_eq!(rig.ui.app.settings.scope, Some(Scope::System));
     assert_eq!(rig.store().get_scope_index(), 1);
     assert_eq!(rig.store().get_flatpak_text(), "Checking Flatpak…");
     // A late answer for the old scope is dropped.
     rig.send(Message::InstalledLoaded(Scope::User, Ok(vec![installed("org.a.One", "One")])));
     rig.send(Message::Navigate(3));
     assert_eq!(rig.store().get_installed_state(), 1);
+}
+
+const SYSTEM_ONLY: Flathub = Flathub::Remotes { user: false, system: true };
+
+#[test]
+fn system_wide_flathub_is_used_and_shown_when_nothing_was_chosen() {
+    let mut rig = rig();
+    rig.popular(vec![flathub_app("org.a.One", "One")]);
+    // Before flatpak answers, the scope is not known: nothing is installed yet.
+    rig.send(Message::AppAction("flathub:org.a.One".into()));
+    assert_eq!(rig.ui.app.statuses().count(), 0);
+    assert!(rig.toast().1.contains("Still checking"));
+
+    rig.send(Message::FlatpakProbed(SYSTEM_ONLY));
+    let store = rig.store();
+    assert_eq!((store.get_scope_index(), store.get_flatpak_state()), (1, 0), "no warning");
+    assert!(store.get_scope_note().contains("everyone"));
+    assert_eq!(rig.ui.app.settings.scope, None, "detected, not saved");
+    rig.send(Message::InstalledLoaded(Scope::System, Ok(vec![installed("org.a.One", "One")])));
+    assert_eq!(rig.card("flathub:org.a.One").action, 1);
+
+    // Choosing what was detected makes it the user's own choice.
+    rig.send(Message::SetScope(1));
+    assert_eq!(rig.ui.app.settings.scope, Some(Scope::System));
+    assert_eq!(rig.store().get_scope_note(), "");
+    assert_eq!(rig.card("flathub:org.a.One").action, 1, "nothing is reloaded");
+}
+
+#[test]
+fn a_chosen_user_scope_stays_and_points_to_the_system_wide_flathub() {
+    let mut rig = rig_with(Settings { scope: Some(Scope::User), ..Settings::default() });
+    rig.send(Message::FlatpakProbed(SYSTEM_ONLY));
+    let store = rig.store();
+    assert_eq!((store.get_scope_index(), store.get_flatpak_state()), (0, 2));
+    let text = store.get_flatpak_text();
+    assert!(text.contains("set up for the system installation") && text.contains("Settings"), "{text}");
+    assert_eq!(rig.ui.app.settings.scope, Some(Scope::User));
+}
+
+#[test]
+fn a_system_copy_of_a_koon_app_is_opened_not_installed() {
+    let mut rig = rig_with_system(&["prism"]);
+    rig.manifest(vec![
+        koon_app("prism", "Prism", vec![asset(AssetKind::AppImage)]),
+        koon_app("neiro", "Neiro", vec![asset(AssetKind::AppImage)]),
+    ]);
+    let rows: Vec<_> = rig.store().get_featured_koon().iter().collect();
+    assert_eq!((rows[0].action, rows[0].label.as_str(), rows[0].meta.as_str()), (5, "Open", "System"));
+    assert_eq!(rows[1].action, 0, "the others can still be installed");
+
+    // Its button starts it; nothing is downloaded.
+    rig.send(Message::AppAction("koon:prism".into()));
+    assert_eq!(rig.ui.app.statuses().count(), 0);
+    assert!(!rig.toast().0, "{}", rig.toast().1);
+
+    rig.send(Message::OpenApp("koon:prism".into()));
+    let detail = rig.store().get_detail();
+    assert!(detail.system && detail.can_open && !detail.can_uninstall);
+    assert_eq!(detail.version, "", "the list's version is not the installed one");
+    assert!(detail.notice.contains("system-wide"), "{}", detail.notice);
+    rig.send(Message::DetailPrimary);
+    rig.send(Message::UninstallApp("koon:prism".into()));
+    rig.send(Message::ConfirmAccepted);
+    rig.send(Message::UpdateApp("koon:prism".into()));
+    assert_eq!(rig.ui.app.statuses().count(), 0, "never installed, updated or removed");
+    assert_eq!(rig.store().get_updates_count(), 0);
+}
+
+#[test]
+fn system_copies_are_listed_as_installed_even_without_the_app_list() {
+    let mut rig = rig_with_system(&["koon-hub", "koondsp-ui"]);
+    rig.send(Message::ManifestLoaded(Err(ManifestError::Net(NetError::Offline))));
+    rig.send(Message::Navigate(3));
+    let rows: Vec<_> = rig.store().get_installed().iter().collect();
+    assert_eq!(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Kōon DSP", "Kōon Suite"]);
+    assert!(rows.iter().all(|r| r.can_open && !r.can_uninstall && !r.can_update && r.meta == "System"));
+}
+
+#[test]
+fn a_copy_the_store_installed_can_still_be_removed_beside_the_system_one() {
+    let mut rig = rig_with_system(&["prism"]);
+    rig.ui.app.registry.upsert(InstalledKoon { id: "prism".into(), version: Some("1.0.0".into()), exec: None });
+    rig.manifest(vec![koon_app("prism", "Prism", vec![asset(AssetKind::AppImage)])]);
+    rig.send(Message::Navigate(3));
+    assert_eq!(rig.store().get_installed().row_count(), 1, "listed once");
+    assert!(rig.store().get_installed().row_data(0).expect("a row").can_uninstall);
+
+    // Once it is gone, the system's copy is what there is.
+    rig.send(Message::UninstallApp("koon:prism".into()));
+    rig.send(Message::ConfirmAccepted);
+    rig.send(Message::KoonRemoved(1, Ok(())));
+    let row = rig.store().get_installed().row_data(0).expect("a row");
+    assert!(!row.can_uninstall && row.meta == "System");
 }
 
 #[test]

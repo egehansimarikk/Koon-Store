@@ -151,9 +151,9 @@ impl Accent {
 pub struct Settings {
     pub mode: ThemeMode,
     pub accent: Accent,
-    /// Where Flatpaks are installed. The user's own installation by default,
-    /// so nothing asks for a password.
-    pub scope: Scope,
+    /// Where Flatpaks are installed. `None` until the user chooses: the store
+    /// then picks by where Flathub is set up (`flatpak::Flathub::scope`).
+    pub scope: Option<Scope>,
     /// Where `apps-manifest.json` is; empty when not set.
     pub manifest_url: String,
     /// Whether the store looks for a newer Kōon Store on start (on by default).
@@ -166,7 +166,7 @@ impl Default for Settings {
         Self {
             mode: ThemeMode::default(),
             accent: Accent::default(),
-            scope: Scope::default(),
+            scope: None,
             manifest_url: String::new(),
             check_updates: true,
         }
@@ -213,7 +213,9 @@ impl Settings {
         }
         if let Some(scope) = scope {
             match Scope::parse(&scope) {
-                Some(scope) => settings.scope = scope,
+                // 0.1.x (schema 1) wrote "user" whether or not it had been chosen.
+                Some(Scope::User) if map.get("schema").and_then(Value::as_u64) == Some(1) => {}
+                Some(scope) => settings.scope = Some(scope),
                 None => problems.push(format!("unknown flatpak_scope {scope:?}")),
             }
         }
@@ -227,14 +229,16 @@ impl Settings {
     }
 
     pub fn to_json(&self) -> String {
-        let value = json!({
-            "schema": 1,
+        let mut value = json!({
+            "schema": 2,
             "theme": self.mode.id(),
             "accent": self.accent.id(),
-            "flatpak_scope": self.scope.as_str(),
             "manifest_url": self.manifest_url,
             "check_updates": self.check_updates,
         });
+        if let Some(scope) = self.scope {
+            value["flatpak_scope"] = scope.as_str().into();
+        }
         format!("{value:#}\n")
     }
 
@@ -267,11 +271,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_follow_the_system_and_stay_in_the_users_own_installation() {
+    fn defaults_follow_the_system_and_leave_the_scope_to_be_detected() {
         let settings = Settings::default();
         assert_eq!(settings.mode, ThemeMode::System);
         assert_eq!(settings.accent, Accent::System);
-        assert_eq!(settings.scope, Scope::User);
+        assert_eq!(settings.scope, None);
         assert_eq!(settings.manifest_url, "");
         assert!(settings.check_updates, "looking for a new version is on unless it is switched off");
     }
@@ -292,11 +296,26 @@ mod tests {
         let settings = Settings {
             mode: ThemeMode::Dark,
             accent: Accent::Amber,
-            scope: Scope::System,
+            scope: Some(Scope::System),
             manifest_url: "https://example.org/apps-manifest.json".into(),
             check_updates: false,
         };
         assert_eq!(Settings::parse(&settings.to_json()), (settings, None));
+    }
+
+    #[test]
+    fn a_scope_counts_as_chosen_only_when_the_user_chose_it() {
+        let scope = |json: &str| Settings::parse(json).0.scope;
+        assert_eq!(scope(r#"{"schema":2}"#), None);
+        assert_eq!(scope(r#"{"schema":2,"flatpak_scope":"user"}"#), Some(Scope::User));
+        assert_eq!(scope(r#"{"flatpak_scope":"user"}"#), Some(Scope::User), "written by hand");
+        // 0.1.x saved its default with every change; "system" had to be chosen.
+        assert_eq!(scope(r#"{"schema":1,"flatpak_scope":"user"}"#), None);
+        assert_eq!(scope(r#"{"schema":1,"flatpak_scope":"system"}"#), Some(Scope::System));
+        // An unchosen scope stays out of the file, and a chosen "user" survives.
+        assert!(!Settings::default().to_json().contains("flatpak_scope"));
+        let user = Settings { scope: Some(Scope::User), ..Settings::default() };
+        assert_eq!(Settings::parse(&user.to_json()).0, user);
     }
 
     #[test]
@@ -306,7 +325,7 @@ mod tests {
         );
         assert_eq!(settings.mode, ThemeMode::System);
         assert_eq!(settings.accent, Accent::Violet, "the good values are kept");
-        assert_eq!(settings.scope, Scope::User);
+        assert_eq!(settings.scope, None);
         assert_eq!(settings.manifest_url, "https://x.org/m.json");
         let problem = problem.expect("reported");
         assert!(problem.contains("purple") && problem.contains("flatpak_scope"), "{problem}");

@@ -8,7 +8,7 @@ use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
 
 use crate::app::{App, Confirm, FailKind, Failure, Load, Message, Page, UpdateSlot};
 use crate::flathub::CATEGORIES;
-use crate::flatpak::{ADD_FLATHUB_COMMAND, Availability, Scope};
+use crate::flatpak::{Availability, Scope, add_flathub_command};
 use crate::models::{AppEntry, AppKey, AppSource, AssetKind, InstallState, TaskKind, TaskPhase, TaskStatus};
 use crate::self_update::{self, Apply, Method, Notice, Status, Step};
 use crate::settings::{Accent, ThemeMode};
@@ -149,6 +149,9 @@ impl App {
 
     /// What a card shows under the summary: the version, else the developer.
     fn meta_of(&self, entry: &AppEntry) -> String {
+        if let Some(app) = self.system_copy(entry) {
+            return self.system_meta(app.version.as_deref());
+        }
         match (&entry.version, &entry.developer) {
             (Some(version), _) => format!("v{}", version.trim_start_matches(['v', 'V'])),
             (None, Some(developer)) => developer.clone(),
@@ -156,8 +159,18 @@ impl App {
         }
     }
 
+    /// `System · v1.2`, or `System` when the version is not known.
+    fn system_meta(&self, version: Option<&str>) -> String {
+        let label = self.t("app.system");
+        match version {
+            Some(version) => format!("{label} · v{}", version.trim_start_matches(['v', 'V'])),
+            None => label,
+        }
+    }
+
     /// The label of the quick action for a state, and its kind:
-    /// 0 get, 1 installed, 2 update, 3 working, 4 not available.
+    /// 0 get, 1 installed, 2 update, 3 working, 4 not available, 5 open (a
+    /// system copy).
     fn action_of(&self, entry: &AppEntry) -> (i32, String, Option<&TaskStatus>) {
         if let Some(job) = self.active_job(&entry.key()) {
             let label = match (job.phase, job.kind) {
@@ -167,6 +180,9 @@ impl App {
                 (_, TaskKind::Uninstall) => "action.removing",
             };
             return (3, self.t(label), Some(job));
+        }
+        if self.system_copy(entry).is_some() {
+            return (5, self.t("action.open"), None);
         }
         match self.install_state(entry).0 {
             InstallState::Installed => (1, self.t("action.installed"), None),
@@ -204,6 +220,7 @@ impl App {
         let mut push = |entry: AppEntry, installed_version: Option<String>, can_open: bool, update: Option<String>| {
             let job = self.active_job(&entry.key());
             let meta = match (&installed_version, &update) {
+                _ if self.system_copy(&entry).is_some() => self.system_meta(installed_version.as_deref()),
                 (Some(have), Some(new)) => format!("{have} → {new}"),
                 (Some(have), None) => format!("v{}", have.trim_start_matches(['v', 'V'])),
                 (None, _) => String::new(),
@@ -217,6 +234,7 @@ impl App {
                 icon: self.icon_of(&entry),
                 can_update: self.install_state(&entry).0 == InstallState::UpdateAvailable,
                 can_open,
+                can_uninstall: self.removal_route(&entry).is_some(),
                 busy: job.is_some(),
                 progress: job.and_then(|j| j.progress).unwrap_or(0.0),
                 indeterminate: job.is_some_and(|j| j.progress.is_none()),
@@ -241,6 +259,15 @@ impl App {
                 let update =
                     (state == InstallState::UpdateAvailable).then(|| entry.version.clone().unwrap_or_default());
                 push(entry, app.version.clone(), app.can_launch(), update);
+            }
+        }
+        for spec in &crate::builtin::APPS {
+            let key = AppKey::new(AppSource::Koon, spec.id);
+            if let Some(entry) = self.find_entry(&key)
+                && let Some(app) = self.system_copy(&entry)
+            {
+                let version = app.version.clone();
+                push(entry, version, true, None);
             }
         }
         rows.sort_by_key(|r| r.name.to_lowercase());
@@ -316,7 +343,7 @@ impl App {
 
     /// The window's banner about Flatpak, and the line in Settings.
     fn flatpak_texts(&self) -> (i32, String, String) {
-        let scope = self.scope_name(self.settings.scope);
+        let scope = self.scope_name(self.scope);
         match &self.availability {
             None => (0, String::new(), self.t("flatpak.checking")),
             Some(Availability::Ready) => (0, String::new(), self.tf("flatpak.ready", &[("scope", &scope)])),
@@ -325,7 +352,24 @@ impl App {
                 (1, text.clone(), text)
             }
             Some(Availability::NoFlathub) => {
-                let text = self.tf("flatpak.no_flathub", &[("scope", &scope), ("command", ADD_FLATHUB_COMMAND)]);
+                let other = match self.scope {
+                    Scope::User => Scope::System,
+                    Scope::System => Scope::User,
+                };
+                // Set up in the other installation: say so, rather than that it is missing.
+                let key = if self.flathub.is_some_and(|f| f.has(other)) {
+                    "flatpak.flathub_elsewhere"
+                } else {
+                    "flatpak.no_flathub"
+                };
+                let text = self.tf(
+                    key,
+                    &[
+                        ("scope", &scope),
+                        ("other", &self.scope_name(other)),
+                        ("command", &add_flathub_command(self.scope)),
+                    ],
+                );
                 (2, text.clone(), text)
             }
         }
@@ -336,13 +380,15 @@ impl App {
         let (action, label, job) = self.action_of(entry);
         let (state, installed_version) = self.install_state(entry);
         let installed = state != InstallState::NotInstalled;
+        let system = self.system_copy(entry).is_some();
         let route = self.install_route(entry);
         let package = matches!(&route, Ok(crate::app::Backend::Koon(Some(a))) if a.kind == AssetKind::Rpm);
         let (notice, notice_kind) = match (&route, installed) {
+            _ if system => (self.t("notice.system_app"), Kind::Info),
             (Err("toast.no_asset"), _) => (self.tf("notice.no_asset", &[("arch", self.env.arch)]), Kind::Warn),
             (Err("toast.no_flatpak"), false) => (self.t("notice.no_flatpak"), Kind::Warn),
             (Err("toast.no_flathub"), false) => {
-                (self.tf("notice.no_flathub", &[("scope", &self.scope_name(self.settings.scope))]), Kind::Warn)
+                (self.tf("notice.no_flathub", &[("scope", &self.scope_name(self.scope))]), Kind::Warn)
             }
             (Ok(_), false) if package => (self.t("notice.package"), Kind::Info),
             _ => (String::new(), Kind::Idle),
@@ -355,8 +401,9 @@ impl App {
         let version = match (&installed_version, &entry.version) {
             (Some(have), Some(new)) if state == InstallState::UpdateAvailable => format!("{have} → {new}"),
             (Some(have), _) => format!("v{}", have.trim_start_matches(['v', 'V'])),
-            (None, Some(new)) => format!("v{}", new.trim_start_matches(['v', 'V'])),
-            (None, None) => String::new(),
+            // The list's version is not the one a system copy has.
+            (None, Some(new)) if !system => format!("v{}", new.trim_start_matches(['v', 'V'])),
+            (None, _) => String::new(),
         };
         let label = if action == 0 && package { self.t("action.download_package") } else { label };
         Detail {
@@ -378,7 +425,8 @@ impl App {
             indeterminate: job.is_some_and(|j| j.progress.is_none()),
             status: job.map(|j| j.detail.clone()).unwrap_or_default().into(),
             can_open,
-            can_uninstall: installed,
+            can_uninstall: self.removal_route(entry).is_some(),
+            system,
             can_cancel: job.is_some(),
             has_website: entry.homepage.is_some(),
             notice: notice.into(),
@@ -601,7 +649,9 @@ impl App {
             ThemeMode::Light => 1,
             ThemeMode::Dark => 2,
         });
-        store.set_scope_index(i32::from(self.settings.scope == Scope::System));
+        store.set_scope_index(i32::from(self.scope == Scope::System));
+        let detected_system = self.settings.scope.is_none() && self.scope == Scope::System;
+        store.set_scope_note(if detected_system { self.t("flatpak.auto_system") } else { String::new() }.into());
         store.set_manifest_custom(!self.settings.manifest_url.is_empty());
         sync_model(&m.accents, self.accent_rows());
         store.set_cache_text(

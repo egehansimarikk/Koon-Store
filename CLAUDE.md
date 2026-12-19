@@ -14,6 +14,7 @@ assets/             koon-store.desktop, koon-store.svg, apps/ (bundled icons of 
 src/main.rs         CLI (`APP_ID`, --help, --version), tracing setup, calls koon_m3::run
 src/app.rs          State (`App`), `Message`, `App::update` -> `Task`s. All logic, no blocking
 src/view.rs         Window: callbacks -> `Message`s; state -> Slint properties after each batch
+src/system_apps.rs  Kōon apps that are part of the system (preinstalled): found, shown, never changed
 src/models.rs       The one `AppEntry` model both sources become; search/merge/compare. No I/O, no GUI types
 src/builtin.rs      Automatic Kōon registry + manifest priority (below)
 src/koon_manifest.rs  Parser for apps-manifest.json (lenient: bad entries skipped, bad JSON is an error)
