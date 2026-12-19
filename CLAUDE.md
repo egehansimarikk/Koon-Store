@@ -62,7 +62,9 @@ The Kōon list is chosen in this order, and the first that applies wins:
 
 1. **User manifest** (`manifest_url` in settings, or `KOON_STORE_MANIFEST_URL`): used alone; its
    errors are shown, never hidden.
-2. **`DEFAULT_MANIFEST_URL`** in `builtin.rs` (empty for now → skipped).
+2. **`DEFAULT_MANIFEST_URL`** in `builtin.rs` (the hosted manifest). For registry apps it gives
+   version and assets only; identity and each tarball's `exec` come from `APPS`. Registry apps it
+   omits are asked of GitHub. A stale saved copy gives way to GitHub when GitHub answers in full.
 3. **Built-in registry** (`APPS`): per repository under `egehansimarikk`, `releases/latest` on GitHub
    gives the version and the `.AppImage` / `.tar.gz` / `.rpm` assets with GitHub's SHA-256 digest.
    A repository without a release is still listed.

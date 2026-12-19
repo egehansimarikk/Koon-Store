@@ -654,12 +654,12 @@ fn the_manifest_address_is_an_optional_override_that_can_be_reset() {
     assert_eq!(rig.store().get_koon_state(), 1, "loading it");
     assert!(rig.store().get_manifest_custom());
 
-    // Reset to Default, and an empty address, both go back to the built-in list.
+    // Reset to Default, and an empty address, both go back to the default list.
     rig.send(Message::ResetManifest);
     assert_eq!(rig.ui.app.settings.manifest_url, "");
-    assert_eq!(rig.store().get_koon_state(), 1, "loading the built-in list");
+    assert_eq!(rig.store().get_koon_state(), 1, "loading the default list");
     assert!(!rig.store().get_manifest_custom());
-    assert!(rig.toast().1.contains("built-in"), "{}", rig.toast().1);
+    assert!(rig.toast().1.contains("default Kōon"), "{}", rig.toast().1);
 
     rig.send(Message::ApplyManifest("https://example.org/m.json".into()));
     rig.send(Message::ApplyManifest("   ".into()));

@@ -8,9 +8,9 @@ Rust with [Slint](https://slint.dev) and the shared Material You 3 crate `koon-m
 Wayland first, with an X11 fallback.
 
 > **Türkçe özet — Kōon Mağazası.** Kōon Mağazası, Kōon OS ve diğer Linux masaüstleri için
-> hızlı bir yazılım merkezidir. Kōon uygulamaları kendiliğinden yüklenir (GitHub Releases
-> üzerinden yerleşik liste; isteğe bağlı kendi `apps-manifest.json` adresiniz de
-> kullanılabilir), Flathub uygulamaları Flathub API v2 ile gezilir ve `flatpak` komutuyla
+> hızlı bir yazılım merkezidir. Kōon uygulamaları kendiliğinden yüklenir (Kōon
+> sunucusundaki liste, yedek olarak GitHub Releases; isteğe bağlı kendi `apps-manifest.json`
+> adresiniz de kullanılabilir), Flathub uygulamaları Flathub API v2 ile gezilir ve `flatpak` komutuyla
 > güvenle kurulur, güncellenir, kaldırılır ve başlatılır (kullanıcı veya sistem kapsamı).
 > Ağ erişimi yalnızca HTTPS ile `curl` üzerinden yapılır. Arayüz Türkçe ve İngilizcedir;
 > Material You 3 temasının birden çok vurgu rengi vardır. GNU GPL v3.0 ile lisanslıdır.
@@ -18,10 +18,10 @@ Wayland first, with an X11 fallback.
 
 ## Overview
 
-Version 0.1.0 covers two sources:
+The store covers two sources:
 
-- **Kōon apps**, which load by themselves: a built-in registry whose versions and
-  downloads come from each app's latest GitHub release.
+- **Kōon apps**, which load by themselves: from the hosted Kōon manifest, completed and
+  backed up by a built-in registry that reads each app's latest GitHub release.
 - **Flathub**, through its public API (v2) and the `flatpak` command.
 
 It does not manage RPM/DNF/OSTree packages, has no accounts or reviews, and runs no
@@ -29,10 +29,11 @@ background service.
 
 ## Features
 
-- **Automatic Kōon Apps.** Nothing to configure: the store reads the latest GitHub Release of
-  each Kōon app (AppImage, `.tar.gz`, `.rpm`), checks downloads against GitHub's SHA-256
-  digest and offers install, update and uninstall. Point it at your own
-  [`apps-manifest.json`](#apps-manifestjson) to override the built-in list.
+- **Automatic Kōon Apps.** Nothing to configure: the store reads the hosted Kōon manifest (or
+  each app's latest GitHub Release) and offers install, update and uninstall of AppImage,
+  `.tar.gz` and `.rpm` files. A download is checked against its SHA-256 when the source gives
+  one. Point the store at your own [`apps-manifest.json`](#apps-manifestjson) to override
+  the list.
 - **Flathub browsing and safe Flatpak management.** Search and browse Flathub through API v2;
   install, update, uninstall and launch apps with the `flatpak` CLI, in **user** or **system**
   scope. Commands are built as argument lists (never through a shell) and app ids are validated.
@@ -184,7 +185,7 @@ Stored in `$XDG_CONFIG_HOME/koon-store/settings.json` (usually
 | `theme` | `system`, `light`, `dark` |
 | `accent` | `system` (wallpaper), `blue`, `violet`, `teal`, `green`, `amber`, `coral`, `slate` |
 | `flatpak_scope` | `user` (default) or `system` |
-| `manifest_url` | optional address of your own manifest; empty (the default) uses the built-in list |
+| `manifest_url` | optional address of your own manifest; empty (the default) uses the [default list](#where-the-kōon-apps-come-from) |
 | `check_updates` | `true` (default) or `false`: look for a new Kōon Store on start. "Check now" and Ctrl+R still work |
 
 `KOON_STORE_MANIFEST_URL` overrides `manifest_url` for one run. In Settings the
@@ -214,22 +215,29 @@ Flathub's popular apps together, and picks the Kōon list in this order:
 
 1. **Your own address** (Settings, or `KOON_STORE_MANIFEST_URL`), if you set
    one. It is used alone; if it fails, the error is shown rather than hidden.
-2. **`DEFAULT_MANIFEST_URL`** (`src/builtin.rs`), a manifest the project may
-   host. It is empty for now, so this step is skipped.
+2. **The hosted manifest**, `https://koon-os.duckdns.org/apps-manifest.json`
+   (`DEFAULT_MANIFEST_URL` in `src/builtin.rs`), refreshed by the server every
+   15 minutes. For an app of the built-in list it gives the version and
+   downloads; name, summary, icon and the program inside an archive stay the
+   store's. An app it leaves out is asked of GitHub.
 3. **The built-in list** (`APPS` in `src/builtin.rs`): Prism, Neiro, Nocturne,
-   Kōon DSP, Kōon Notes and the Kōon Suite (`koon-apps`). For each, the store
-   asks GitHub for `releases/latest` of the repository under `egehansimarikk`
-   and offers its `.AppImage`, `.tar.gz` and `.rpm` files, checked against
-   GitHub's SHA-256 digest. A repository without a release is still listed.
+   Kōon DSP, Kōon Notes and the Kōon Suite (`koon-apps`). Used when the hosted
+   manifest cannot be. For each, the store asks GitHub for `releases/latest` of
+   the repository under `egehansimarikk` and offers its `.AppImage`, `.tar.gz`
+   and `.rpm` files, checked against GitHub's SHA-256 digest. A repository
+   without a release is still listed.
 
-Answers are cached for 15 minutes in `$XDG_CACHE_HOME/koon-store/api/`, which
-keeps the store well inside GitHub's 60 anonymous requests an hour (six per
-refresh). If GitHub cannot be reached, the last saved answer is shown and
-marked as old.
+The hosted manifest carries no digests yet, so downloads it lists are not
+checksum-verified; a `sha256` or GitHub's `digest` field on an asset turns the
+check on.
+
+Answers are cached for 15 minutes in `$XDG_CACHE_HOME/koon-store/api/`. If a
+server cannot be reached, the last saved answer is shown and marked old; for the
+hosted manifest, GitHub is tried first.
 
 ## `apps-manifest.json`
 
-The format of a manifest, for your own address or for a future default. It must
+The format of a manifest, for your own address. It must
 be `https://`; for testing a manifest before publishing, an absolute path or
 `file://` address works too.
 
@@ -280,13 +288,13 @@ Fields (all optional except what is marked):
 | `name` | Display name. Defaults to `id`. |
 | `summary` | One line for cards. Defaults to the first sentence of `description`. |
 | `description` | Plain text for the app page. |
-| `version` | Compared with the installed version to offer an update. |
+| `version` | Compared with the installed version to offer an update. GitHub's `tag_name` (`v1.4.2`) is read too. |
 | `developer`, `license` | Shown as chips on the app page. |
 | `icon`, `screenshots` | `https://` addresses; others are ignored. |
 | `homepage`, `repo` | `https://` links. |
 | `categories` | Free text. |
 | `flatpak_id` | If the app is also a Flatpak: used to install it from Flathub when there is no download for this machine, and to merge the Kōon and Flathub entries in search. |
-| `assets[]` | Downloads. `arch`: `x86_64`, `aarch64` or `any` (guessed from the address when missing). `type`: `appimage`, `tar.gz` (also `tgz`) or `rpm` (guessed from the address when missing). `sha256`: checked after download when present. `exec`: for archives, the program to start, relative to the archive root. `size`: bytes, for the progress bar. |
+| `assets[]` | Downloads. `arch`: `x86_64`, `aarch64` or `any` (guessed from the address when missing). `type`: `appimage`, `tar.gz` (also `tgz`) or `rpm` (guessed from the address when missing). `sha256` (or `digest`, `sha256:<hex>`): checked after download when present. `platform`: anything but `linux`, `any` or `all` is ignored. `exec`: for archives, the program to start, relative to the archive root. `size`: bytes, for the progress bar. |
 
 What is also accepted: a bare array instead of `{"apps": [..]}`, `apps` as an
 object keyed by id, `assets` as an object keyed by architecture, and common
@@ -302,7 +310,7 @@ How downloads are handled:
   extracted into the same folder. Give `exec` for the store to be able to
   start it; without it the app installs but has no Open button.
 - **rpm:** after an explicit confirmation it is only *downloaded* to your
-  Downloads folder. Kōon Store never installs system packages in 0.1.0.
+  Downloads folder. Kōon Store never installs system packages.
 - Older versions are removed after a new one is in place. Uninstall removes the folder.
 
 ## Known limits

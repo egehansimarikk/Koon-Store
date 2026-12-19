@@ -5,10 +5,12 @@
 //!
 //! 1. an address the user typed in Settings (or `KOON_STORE_MANIFEST_URL`):
 //!    used alone, and its errors are shown as they are;
-//! 2. [`DEFAULT_MANIFEST_URL`], if the project publishes one and it answers
-//!    with at least one app;
-//! 3. the built-in registry below, whose versions and downloads come from the
-//!    latest GitHub release of each repository.
+//! 2. the project's hosted manifest, [`DEFAULT_MANIFEST_URL`], if it answers
+//!    with at least one app. For an app of the registry below it gives the
+//!    version and downloads; an app it leaves out is asked of GitHub;
+//! 3. the registry alone, whose versions and downloads come from the latest
+//!    GitHub release of each repository. Also used instead of an old saved
+//!    copy of the manifest, when the server is down and GitHub answers.
 //!
 //! Every answer is cached by [`Cache`] (15 minutes), so opening the store a
 //! few times, or pressing refresh, does not spend GitHub's anonymous rate limit
@@ -20,14 +22,15 @@ use koon_i18n::Lang;
 use serde_json::{Value, json};
 
 use crate::cache::{Cache, Fresh};
+use crate::install::file_name_from_url;
 use crate::koon_manifest::{self, Loaded, Manifest, ManifestError, parse_asset, safe_relative};
 use crate::models::{AppEntry, AppSource, Asset, AssetKind};
 use crate::net::{self, NetError};
 use crate::strings::tr;
 
-/// An `apps-manifest.json` the project hosts, tried before GitHub. Empty: the
-/// project publishes none yet, so the registry below is used straight away.
-pub const DEFAULT_MANIFEST_URL: &str = "";
+/// The `apps-manifest.json` the project hosts, tried before GitHub so that a
+/// refresh does not spend GitHub's anonymous rate limit.
+pub const DEFAULT_MANIFEST_URL: &str = "https://koon-os.duckdns.org/apps-manifest.json";
 
 /// The GitHub account all built-in apps live under.
 const OWNER: &str = "egehansimarikk";
@@ -130,6 +133,12 @@ pub const APPS: [Builtin; 6] = [
 ];
 
 impl Builtin {
+    /// Whether a manifest's `id` means this app: the hosted manifest keys its
+    /// apps by repository name.
+    fn is_called(&self, id: &str) -> bool {
+        id.eq_ignore_ascii_case(self.id) || id.eq_ignore_ascii_case(self.repo)
+    }
+
     fn summary_key(&self) -> String {
         format!("builtin.{}.summary", self.id)
     }
@@ -274,23 +283,85 @@ fn assemble(outcomes: Vec<Outcome>, lang: Lang) -> Result<Loaded, ManifestError>
         return Err(ManifestError::NoApps);
     }
     let mut stale = false;
-    let apps = APPS
+    let apps = APPS.iter().zip(outcomes).map(|(spec, outcome)| answered(spec, lang, outcome, &mut stale)).collect();
+    Ok(Loaded { manifest: Manifest { apps, skipped: 0 }, stale })
+}
+
+/// The entry for what GitHub said about `spec`; sets `stale` if that is not
+/// up to date.
+fn answered(spec: &Builtin, lang: Lang, outcome: Outcome, stale: &mut bool) -> AppEntry {
+    match outcome {
+        Outcome::Release { release, stale: old } => {
+            *stale |= old;
+            entry(spec, lang, Some(&release))
+        }
+        Outcome::NoRelease => entry(spec, lang, None),
+        Outcome::Failed(err) => {
+            tracing::warn!("no release information for {}: {err}", spec.repo);
+            *stale = true;
+            entry(spec, lang, None)
+        }
+    }
+}
+
+// --- the hosted manifest ---
+
+/// The entry for an app of the registry that the hosted manifest lists: the
+/// release is the manifest's, everything that does not change is the store's.
+fn hosted(spec: &Builtin, lang: Lang, listed: AppEntry) -> AppEntry {
+    let mut assets = listed.assets;
+    for asset in assets.iter_mut().filter(|a| a.kind == AssetKind::TarGz && a.exec.is_none()) {
+        asset.exec = spec.exec_in(&file_name_from_url(&asset.url));
+    }
+    AppEntry {
+        version: listed.version,
+        screenshots: listed.screenshots,
+        flatpak_id: listed.flatpak_id,
+        assets,
+        ..entry(spec, lang, None)
+    }
+}
+
+/// The hosted manifest's apps, completed from the registry. The registry's apps
+/// come first, in its order; one that the manifest leaves out, or lists without
+/// a version, is asked of GitHub. Apps only the manifest knows follow.
+async fn complete(loaded: Loaded, cache: &Cache, fresh: Fresh, lang: Lang) -> Loaded {
+    let Loaded { manifest: Manifest { apps: mut others, skipped }, mut stale } = loaded;
+    let listed: Vec<Option<AppEntry>> = APPS
         .iter()
-        .zip(outcomes)
-        .map(|(spec, outcome)| match outcome {
-            Outcome::Release { release, stale: old } => {
-                stale |= old;
-                entry(spec, lang, Some(&release))
-            }
-            Outcome::NoRelease => entry(spec, lang, None),
-            Outcome::Failed(err) => {
-                tracing::warn!("no release information for {}: {err}", spec.repo);
-                stale = true;
-                entry(spec, lang, None)
-            }
+        .map(|spec| others.iter().position(|app| spec.is_called(&app.id)).map(|at| others.remove(at)))
+        .map(|app| app.filter(|a| a.version.is_some()))
+        .collect();
+    let asked = join_all(APPS.iter().zip(&listed).map(|(spec, listed)| async move {
+        match listed {
+            Some(_) => None,
+            None => Some(fetch(spec, cache, fresh).await),
+        }
+    }))
+    .await;
+    let mut apps: Vec<AppEntry> = APPS
+        .iter()
+        .zip(listed.into_iter().zip(asked))
+        .filter_map(|(spec, answer)| match answer {
+            (Some(listed), _) => Some(hosted(spec, lang, listed)),
+            (None, outcome) => outcome.map(|outcome| answered(spec, lang, outcome, &mut stale)),
         })
         .collect();
-    Ok(Loaded { manifest: Manifest { apps, skipped: 0 }, stale })
+    apps.append(&mut others);
+    Loaded { manifest: Manifest { apps, skipped }, stale }
+}
+
+/// What to show when the hosted manifest gave apps. A stale answer means the
+/// server could not be reached: GitHub, if it answers in full, knows better
+/// than the saved copy.
+async fn from_hosted(loaded: Loaded, cache: &Cache, fresh: Fresh, lang: Lang) -> Loaded {
+    if loaded.stale
+        && let Ok(builtin) = load_builtin(cache, fresh, lang).await
+        && !builtin.stale
+    {
+        return builtin;
+    }
+    complete(loaded, cache, fresh, lang).await
 }
 
 /// The built-in apps with their latest releases from GitHub.
@@ -317,7 +388,9 @@ async fn load_from(
     }
     if !default_url.trim().is_empty() {
         match koon_manifest::load(default_url, cache, fresh).await {
-            Ok(loaded) if !loaded.manifest.apps.is_empty() => return Ok(loaded),
+            Ok(loaded) if !loaded.manifest.apps.is_empty() => {
+                return Ok(from_hosted(loaded, cache, fresh, lang).await);
+            }
             Ok(_) => tracing::info!("the default manifest lists no apps; using the built-in list"),
             Err(err) => tracing::info!("the default manifest cannot be used ({err}); using the built-in list"),
         }
@@ -381,7 +454,7 @@ mod tests {
         for wanted in ["prism", "neiro", "nocturne", "koondsp", "koon-notes"] {
             assert!(APPS.iter().any(|a| a.id == wanted), "{wanted} is missing");
         }
-        assert!(DEFAULT_MANIFEST_URL.is_empty() || net::is_https(DEFAULT_MANIFEST_URL));
+        assert!(net::is_https(DEFAULT_MANIFEST_URL));
     }
 
     #[tokio::test]
@@ -433,6 +506,10 @@ mod tests {
         assert_eq!(
             exec("nocturne", "nocturne-linux-x86_64.tar.gz").as_deref(),
             Some("nocturne-linux-x86_64/nocturne-deezer")
+        );
+        assert_eq!(
+            exec("koon-notes", "koon-notes-0.1.0-x86_64-linux.tar.gz").as_deref(),
+            Some("koon-notes-0.1.0-x86_64-linux/koon-notes")
         );
         assert_eq!(exec("koondsp", "koondsp-0.1.1-x86_64.tar.gz").as_deref(), Some("usr/bin/koondsp-ui"));
         assert_eq!(
@@ -509,6 +586,49 @@ mod tests {
         assert_eq!(turkish.manifest.apps[0].assets, prism.assets);
     }
 
+    /// The hosted manifest as `parse` reads it: repository names for ids, and
+    /// no program named for the archive.
+    fn listing() -> Loaded {
+        let json = r#"{"apps":{
+            "Prism": {"tag_name": "v9.0.0", "assets": [
+                {"platform": "linux", "download_url": "https://example.org/prism-9.0.0-linux-x86_64.tar.gz"}]},
+            "koondsp": {"assets": []},
+            "Newcomer": {"tag_name": "v1.0.0"}
+        }}"#;
+        Loaded { manifest: koon_manifest::parse(json).expect("valid"), stale: false }
+    }
+
+    #[tokio::test]
+    async fn the_hosted_manifest_is_completed_from_the_registry() {
+        let tmp = TempDir::new();
+        let cache = seeded(&tmp).await;
+        let loaded = from_hosted(listing(), &cache, Fresh::Use, Lang::En).await;
+        let apps = &loaded.manifest.apps;
+        let ids: Vec<_> = apps.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["prism", "neiro", "nocturne", "koondsp", "koon-notes", "koon-apps", "Newcomer"]);
+        assert!(!loaded.stale);
+
+        // Listed: the manifest's release under the store's identity.
+        let prism = &apps[0];
+        assert_eq!((prism.name.as_str(), prism.version.as_deref()), ("Prism", Some("9.0.0")));
+        assert!(!prism.summary.is_empty() && prism.icon_url.is_some());
+        assert_eq!(prism.assets[0].exec.as_deref(), Some("prism-9.0.0-linux-x86_64/prism"));
+        // Left out, or listed without a version: GitHub's (here the saved answer).
+        assert_eq!(apps[3].version.as_deref(), Some("1.2.3"), "koondsp");
+        assert_eq!(apps[4].version.as_deref(), Some("1.2.3"), "koon-notes");
+    }
+
+    #[tokio::test]
+    async fn an_old_saved_manifest_gives_way_to_github() {
+        let tmp = TempDir::new();
+        let cache = seeded(&tmp).await;
+        let old = Loaded { stale: true, ..listing() };
+        let loaded = from_hosted(old, &cache, Fresh::Use, Lang::En).await;
+        assert!(!loaded.stale);
+        assert_eq!(loaded.manifest.apps.len(), APPS.len());
+        assert_eq!(loaded.manifest.apps[0].version.as_deref(), Some("0.1.4"));
+    }
+
     #[tokio::test]
     async fn the_order_is_custom_then_default_then_built_in() {
         let tmp = TempDir::new();
@@ -532,7 +652,7 @@ mod tests {
 
         // Without one, the default manifest is used when it answers with apps...
         let loaded = load_from(&default, "  ", &cache, Fresh::Use, Lang::En).await.expect("default");
-        assert_eq!(ids(loaded), ["theirs"]);
+        assert_eq!(ids(loaded).last().map(String::as_str), Some("theirs"));
         // ...and otherwise (unreachable, empty, or not configured) the built-in list.
         for unusable in [missing.as_str(), empty.as_str(), ""] {
             let loaded = load_from(unusable, "", &cache, Fresh::Use, Lang::En).await.expect("built in");

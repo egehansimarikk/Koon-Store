@@ -5,7 +5,8 @@
 //! The parser is forgiving on purpose: it accepts the documented shape and a
 //! few obvious variants, skips an entry it cannot use instead of failing the
 //! whole file, and only refuses a file that is not JSON. See `README.md` for
-//! the schema.
+//! the schema. The hosted manifest (`apps` keyed by repository, GitHub's
+//! `tag_name` and `download_url`) is one of those shapes.
 
 use std::path::PathBuf;
 
@@ -49,8 +50,10 @@ fn text(value: &Value, keys: &[&str]) -> Option<String> {
     })
 }
 
+/// The first of `keys` that holds an `https://` address. A key with something
+/// else in it (`"repo": "Prism"`) does not hide a later one.
 fn https(value: &Value, keys: &[&str]) -> Option<String> {
-    text(value, keys).filter(|url| net::is_https(url))
+    keys.iter().find_map(|key| text(value, &[key]).filter(|url| net::is_https(url)))
 }
 
 fn list(value: &Value, keys: &[&str]) -> Vec<String> {
@@ -122,6 +125,13 @@ pub(crate) fn parse_asset(value: &Value, arch_hint: Option<&str>) -> Option<Asse
         _ => text(value, &["url", "download_url", "browser_download_url"]),
     }
     .filter(|u| net::is_https(u))?;
+    // A download for another system is of no use, whatever its kind.
+    let elsewhere = text(value, &["platform"])
+        .map(|p| p.to_ascii_lowercase())
+        .is_some_and(|p| !p.starts_with("linux") && p != "any" && p != "all");
+    if elsewhere {
+        return None;
+    }
     let declared = text(value, &["type", "kind", "format"]);
     let kind = declared.as_deref().and_then(AssetKind::from_name).or_else(|| AssetKind::from_name(&url))?;
     let arch = text(value, &["arch", "architecture"])
@@ -130,7 +140,7 @@ pub(crate) fn parse_asset(value: &Value, arch_hint: Option<&str>) -> Option<Asse
         .or_else(|| arch_hint.and_then(arch_from))
         .or_else(|| arch_from(&url))
         .unwrap_or("any");
-    let sha256 = text(value, &["sha256", "checksum"])
+    let sha256 = text(value, &["sha256", "checksum", "digest"])
         .map(|s| s.trim_start_matches("sha256:").to_ascii_lowercase())
         .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()));
     let size = value.get("size").and_then(Value::as_u64);
@@ -194,7 +204,8 @@ fn parse_app(value: &Value, key: Option<&str>) -> Option<AppEntry> {
         name,
         summary,
         description,
-        version: text(value, &["version", "latest_version", "latest"]),
+        version: text(value, &["version", "latest_version", "latest"])
+            .or_else(|| text(value, &["tag_name"]).map(|tag| tag.trim_start_matches(['v', 'V']).to_owned())),
         developer: text(value, &["developer", "author", "publisher"]),
         license: text(value, &["license", "licence"]),
         icon_url: https(value, &["icon", "icon_url", "icon_uri"]),
@@ -339,6 +350,62 @@ mod tests {
         assert_eq!((tar.kind, tar.arch.as_str()), (AssetKind::TarGz, "aarch64"));
         assert_eq!(tar.exec.as_deref(), Some("prism/bin/prism"));
         assert_eq!(app.assets[2].kind, AssetKind::Rpm);
+    }
+
+    /// What the hosted manifest looks like (shortened).
+    const HOSTED: &str = r###"{
+        "generated_at": "2026-12-19T10:30:02Z",
+        "owner": "egehansimarikk",
+        "apps": {
+            "Nocturne": {
+                "repo": "Nocturne",
+                "repo_url": "https://github.com/egehansimarikk/Nocturne",
+                "release_url": "https://github.com/egehansimarikk/Nocturne/releases/tag/v0.2.7",
+                "tag_name": "v0.2.7",
+                "published_at": "2026-12-13T10:19:40Z",
+                "body": "## Release notes",
+                "fetched_at": "2026-12-19T10:30:02Z",
+                "stale": false,
+                "assets": [
+                    {"name": "nocturne-deezer_0.2.7_amd64.deb", "format": "deb", "platform": "linux", "size": 13863010,
+                     "size_human": "13.2 MB", "download_url": "https://example.org/nocturne-deezer_0.2.7_amd64.deb"},
+                    {"name": "nocturne-linux-x86_64.tar.gz", "format": "tar.gz", "platform": "linux", "size": 18928027,
+                     "size_human": "18.1 MB", "download_url": "https://example.org/nocturne-linux-x86_64.tar.gz"},
+                    {"name": "Nocturne-Setup-v0.2.7-win64.exe", "format": "exe", "platform": "windows", "size": 8803450,
+                     "size_human": "8.4 MB", "download_url": "https://example.org/Nocturne-Setup-v0.2.7-win64.exe"}
+                ]
+            }
+        }
+    }"###;
+
+    #[test]
+    fn the_hosted_manifest_parses() {
+        let manifest = parse(HOSTED).expect("valid");
+        assert_eq!(manifest.skipped, 0);
+        let [app] = manifest.apps.as_slice() else { panic!("one app expected") };
+        assert_eq!(app.id, "Nocturne");
+        assert_eq!(app.version.as_deref(), Some("0.2.7"), "from the tag");
+        // `repo` is only a name; the address is in `repo_url`.
+        assert_eq!(app.repo_url.as_deref(), Some("https://github.com/egehansimarikk/Nocturne"));
+        // Release notes are not a description of the app.
+        assert_eq!(app.description, "");
+        let [tar] = app.assets.as_slice() else { panic!("only the archive can be installed") };
+        assert_eq!((tar.kind, tar.arch.as_str(), tar.size), (AssetKind::TarGz, "x86_64", Some(18_928_027)));
+        assert_eq!(tar.sha256, None);
+    }
+
+    #[test]
+    fn downloads_for_other_systems_are_left_out_and_github_digests_are_read() {
+        let manifest = parse(&format!(
+            r#"[{{"id":"a","assets":[
+                {{"url":"https://x/a-win.tar.gz","platform":"windows"}},
+                {{"url":"https://x/a.tar.gz","platform":"Linux","digest":"sha256:{}"}}]}}]"#,
+            "b".repeat(64)
+        ))
+        .expect("valid");
+        let [asset] = manifest.apps[0].assets.as_slice() else { panic!("one asset expected") };
+        assert_eq!(asset.url, "https://x/a.tar.gz");
+        assert_eq!(asset.sha256, Some("b".repeat(64)));
     }
 
     #[test]
