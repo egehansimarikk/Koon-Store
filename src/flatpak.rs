@@ -325,14 +325,52 @@ pub enum Event {
     SpawnFailed(String),
 }
 
+/// Whether `flatpak` said the app it was asked to remove is not there.
+pub fn says_not_installed<'a>(lines: impl IntoIterator<Item = &'a str>) -> bool {
+    lines.into_iter().any(|l| {
+        let l = l.to_ascii_lowercase();
+        l.contains("not installed") || l.contains("no installed refs found")
+    })
+}
+
+/// The installation `id` is in: `preferred` first, then the other one.
+/// `None` when it is in neither (or `flatpak` cannot say).
+pub async fn installed_scope(id: &str, preferred: Scope) -> Option<Scope> {
+    if !is_valid_app_id(id) {
+        return None;
+    }
+    let other = if preferred == Scope::User { Scope::System } else { Scope::User };
+    for scope in [preferred, other] {
+        if query(&["info", scope.flag(), "--show-commit", id], QUERY_TIMEOUT).await.is_ok() {
+            return Some(scope);
+        }
+    }
+    None
+}
+
 /// Starts `op`. The stream ends after one [`Event::Done`] or
 /// [`Event::SpawnFailed`]; dropping it earlier stops `flatpak`.
+///
+/// A removal looks for the installation the app is really in, and one that is
+/// no longer there at all counts as removed.
 pub fn run(op: &Op, scope: Scope) -> impl Stream<Item = Event> + Send + 'static {
-    let args = op.args(scope);
+    let op = op.clone();
     worker::stream(move |tx| {
         async move {
-            match args {
-                Ok(args) => run_process(args, tx).await,
+            let mut scope = scope;
+            if let Op::Uninstall(id) = &op {
+                match installed_scope(id, scope).await {
+                    Some(found) => scope = found,
+                    None if koon_sys::which("flatpak").is_some() => {
+                        let _ = tx.send(Event::Line { text: format!("{id} is not installed"), error: false });
+                        let _ = tx.send(Event::Done(0));
+                        return;
+                    }
+                    None => {}
+                }
+            }
+            match op.args(scope) {
+                Ok(args) => run_process(args, tx, matches!(op, Op::Uninstall(_))).await,
                 Err(why) => {
                     let _ = tx.send(Event::SpawnFailed(why));
                 }
@@ -349,14 +387,15 @@ async fn read_some<R: AsyncRead + Unpin>(pipe: &mut Option<R>, buffer: &mut [u8]
     }
 }
 
-fn report(tx: &UnboundedSender<Event>, lines: Vec<String>, error: bool) {
+fn report(tx: &UnboundedSender<Event>, said: &mut Vec<String>, lines: Vec<String>, error: bool) {
     for text in lines {
+        said.push(text.clone());
         let event = parse_progress(&text).map_or(Event::Line { text, error }, Event::Progress);
         let _ = tx.send(event);
     }
 }
 
-async fn run_process(args: Vec<String>, tx: UnboundedSender<Event>) {
+async fn run_process(args: Vec<String>, tx: UnboundedSender<Event>, removing: bool) {
     let spawned = Command::new("flatpak")
         .args(&args)
         // The C locale, so the output has one language; and no colours.
@@ -379,6 +418,7 @@ async fn run_process(args: Vec<String>, tx: UnboundedSender<Event>) {
             return;
         }
     };
+    let mut said = Vec::new();
     let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
     let (mut split_out, mut split_err) = (LineSplitter::default(), LineSplitter::default());
     let (mut buf_out, mut buf_err) = ([0_u8; 4096], [0_u8; 4096]);
@@ -387,22 +427,26 @@ async fn run_process(args: Vec<String>, tx: UnboundedSender<Event>) {
             n = read_some(&mut out, &mut buf_out), if out.is_some() => {
                 if n == 0 {
                     out = None;
-                    report(&tx, split_out.finish().into_iter().collect(), false);
+                    report(&tx, &mut said, split_out.finish().into_iter().collect(), false);
                 } else {
-                    report(&tx, split_out.push(&buf_out[..n]), false);
+                    report(&tx, &mut said, split_out.push(&buf_out[..n]), false);
                 }
             }
             n = read_some(&mut err, &mut buf_err), if err.is_some() => {
                 if n == 0 {
                     err = None;
-                    report(&tx, split_err.finish().into_iter().collect(), true);
+                    report(&tx, &mut said, split_err.finish().into_iter().collect(), true);
                 } else {
-                    report(&tx, split_err.push(&buf_err[..n]), true);
+                    report(&tx, &mut said, split_err.push(&buf_err[..n]), true);
                 }
             }
         }
     }
-    let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+    let mut code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+    // Gone already (removed by hand, or by another program in the meantime).
+    if removing && code != 0 && says_not_installed(said.iter().map(String::as_str)) {
+        code = 0;
+    }
     let _ = tx.send(Event::Done(code));
 }
 
@@ -546,6 +590,27 @@ pub fn error_summary<'a>(lines: impl IntoIterator<Item = &'a str>) -> String {
 mod tests {
     use super::*;
     use futures::StreamExt;
+
+    #[test]
+    fn an_app_that_is_already_gone_is_recognised() {
+        assert!(says_not_installed(["error: org.mozilla.firefox/x86_64/master not installed"]));
+        assert!(says_not_installed(["Nothing to do.", "error: No installed refs found for 'org.x.Y'"]));
+        assert!(!says_not_installed(["error: Authorization required"]));
+    }
+
+    #[test]
+    fn removal_uses_the_scope_given_and_a_missing_app_has_none() {
+        for scope in [Scope::User, Scope::System] {
+            let args = Op::Uninstall("org.mozilla.firefox".into()).args(scope).expect("valid");
+            assert_eq!(args[1], scope.flag());
+        }
+        // `flatpak` itself missing: nothing can be found, nothing is claimed.
+        if koon_sys::which("flatpak").is_none() {
+            let found = futures::executor::block_on(installed_scope("org.mozilla.firefox", Scope::System));
+            assert_eq!(found, None);
+        }
+        assert_eq!(futures::executor::block_on(installed_scope("--user", Scope::User)), None);
+    }
 
     #[test]
     fn application_ids_are_checked() {

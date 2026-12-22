@@ -486,21 +486,31 @@ fn icon_name(id: &str, extension: &str) -> String {
     format!("koon-store-{id}.{extension}")
 }
 
+/// Removes a file; one that is already gone (or whose folder is not one, as
+/// `hicolor/index.theme/apps`) is nothing to remove.
 fn remove_file(path: &Path) -> Result<(), String> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", path.display())),
+        Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => Err(format!("{}: {e}", path.display())),
         _ => Ok(()),
     }
 }
 
+/// Removes the icons of `id` from every size folder of `hicolor`, whatever
+/// else lies there (`index.theme`, `icon-theme.cache`, …). Every file is tried;
+/// the first real error is returned after.
 fn remove_icons(dirs: &Dirs, id: &str) -> Result<(), String> {
     let Ok(sizes) = std::fs::read_dir(hicolor(dirs)) else { return Ok(()) };
-    for size in sizes.flatten() {
+    let mut first = Ok(());
+    for size in sizes.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
         for extension in ["svg", "png"] {
-            remove_file(&size.path().join("apps").join(icon_name(id, extension)))?;
+            let result = remove_file(&size.join("apps").join(icon_name(id, extension)));
+            if first.is_ok() {
+                first = result;
+            }
         }
     }
-    Ok(())
+    first
 }
 
 fn write(path: &Path, contents: &[u8]) -> Result<(), String> {
@@ -586,10 +596,10 @@ pub fn remove(dirs: &Dirs, id: &str) -> Result<(), String> {
     if !is_safe_id(id) {
         return Err(format!("{id:?} is not a safe app id"));
     }
-    for entry in entries_of(dirs, id) {
-        remove_file(&entry)?;
-    }
-    remove_icons(dirs, id)
+    // Both are tried, so that a stale entry never keeps the icon, or the reverse.
+    let entries = entries_of(dirs, id).iter().map(|entry| remove_file(entry)).find(Result::is_err);
+    let icons = remove_icons(dirs, id);
+    entries.unwrap_or(Ok(())).and(icons)
 }
 
 /// Tells the desktop the menu changed. All of it is optional.
@@ -605,7 +615,7 @@ pub async fn refresh(dirs: &Dirs) {
         let icons = icons.to_string_lossy().into_owned();
         commands.push(("gtk-update-icon-cache", vec!["-f".into(), "-t".into(), icons]));
     }
-    commands.push(("kbuildsycoca6", Vec::new()));
+    commands.push(("kbuildsycoca6", vec!["--noincremental".into()]));
     for (program, args) in commands {
         if koon_sys::which(program).is_none() {
             continue;
@@ -739,6 +749,38 @@ mod tests {
         assert!(!has_entry(&dirs, "prism"));
         assert!(!icon.exists());
         assert_eq!(remove(&dirs, "prism"), Ok(()), "removing twice is fine");
+    }
+
+    #[test]
+    fn removing_ignores_files_in_hicolor_and_what_is_already_gone() {
+        let tmp = TempDir::new();
+        let dirs = dirs(&tmp);
+        let hicolor = dirs.share.join("icons/hicolor");
+        put(&hicolor.join("index.theme"), b"[Icon Theme]\n");
+        put(&hicolor.join("icon-theme.cache"), b"x");
+        let icon = hicolor.join("scalable/apps/koon-store-koon-notes.svg");
+        put(&icon, b"<svg/>");
+        let entry = dirs.share.join("applications/koon-notes.desktop");
+        put(&entry, format!("[Desktop Entry]\n{MARKER}=koon-notes\n").as_bytes());
+
+        assert_eq!(remove(&dirs, "koon-notes"), Ok(()));
+        assert!(!icon.exists() && !entry.exists());
+        assert!(hicolor.join("index.theme").is_file(), "other files stay");
+
+        // Done by hand before: the icon gone, the entry gone.
+        assert_eq!(remove(&dirs, "koon-notes"), Ok(()));
+        std::fs::remove_dir_all(&hicolor).expect("rm");
+        assert_eq!(remove(&dirs, "koon-notes"), Ok(()));
+    }
+
+    #[test]
+    fn an_entry_removed_by_hand_does_not_keep_the_icon() {
+        let tmp = TempDir::new();
+        let dirs = dirs(&tmp);
+        let icon = dirs.share.join("icons/hicolor/256x256/apps/koon-store-prism.png");
+        put(&icon, b"x");
+        assert_eq!(remove(&dirs, "prism"), Ok(()));
+        assert!(!icon.exists());
     }
 
     #[tokio::test]

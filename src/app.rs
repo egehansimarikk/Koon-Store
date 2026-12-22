@@ -20,7 +20,7 @@ use slint::{Rgba8Pixel, SharedPixelBuffer};
 
 use crate::builtin;
 use crate::cache::{Cache, Fresh};
-use crate::desktop::Meta;
+use crate::desktop::{self, Meta};
 use crate::flathub::{self, Apps};
 use crate::flatpak::{self, Availability, Flathub, FlatpakError, InstalledApp, Op, Scope, Update};
 use crate::images;
@@ -317,6 +317,8 @@ pub enum Message {
     CacheSize(u64),
     CacheCleared(Result<u64, String>),
     ToastExpired(u64),
+    /// The desktop was told the menu changed.
+    MenuRefreshed,
     WebsiteOpened(Result<(), String>),
     /// Whether the check was asked for by the user, and what it found.
     UpdateChecked(bool, Result<Checked, CheckError>),
@@ -882,6 +884,9 @@ impl App {
                 tasks.push(self.show_toast(Kind::Ok, message));
                 if matches!(backend, Backend::Flatpak { .. }) {
                     tasks.push(self.load_flatpak());
+                    let dirs = self.env.dirs.clone();
+                    tasks
+                        .push(Task::perform(async move { desktop::refresh(&dirs).await }, |()| Message::MenuRefreshed));
                 }
             }
             TaskPhase::Failed => {
@@ -1184,6 +1189,7 @@ impl App {
                 self.toast = None;
                 Task::none()
             }
+            Message::MenuRefreshed => Task::none(),
             Message::ToastExpired(generation) => {
                 if generation == self.toast_gen {
                     self.toast = None;
