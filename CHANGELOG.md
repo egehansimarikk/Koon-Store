@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-22
+
+### Fixed
+
+- Removing a Kōon app no longer fails with `Not a directory (os error 20)`: icon cleanup skips the files
+  in `icons/hicolor` (such as `index.theme`), and an icon or menu entry that is already gone is not an error.
+- Removing a Flatpak app finds the installation (user or system) it is really in; an app that is already
+  gone counts as removed instead of staying in the list.
+- The menu caches are refreshed after Flatpak installs and removals too (`kbuildsycoca6 --noincremental`).
+
 ## [0.1.3] - 2026-12-19
 
 ### Fixed
@@ -79,7 +89,8 @@ Initial MVP.
 - `koon-m3` pinned as a git dependency (`egehansimarikk/koon-apps`, tag `v0.2.1`).
 - CI and release workflows; `.deb`, `.rpm` and portable `.tar.gz` packages.
 
-[Unreleased]: https://github.com/egehansimarikk/Koon-Store/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/egehansimarikk/Koon-Store/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/egehansimarikk/Koon-Store/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/egehansimarikk/Koon-Store/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/egehansimarikk/Koon-Store/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/egehansimarikk/Koon-Store/compare/v0.1.0...v0.1.1
