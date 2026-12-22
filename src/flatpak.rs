@@ -598,18 +598,18 @@ mod tests {
         assert!(!says_not_installed(["error: Authorization required"]));
     }
 
-    #[test]
-    fn removal_uses_the_scope_given_and_a_missing_app_has_none() {
+    #[tokio::test]
+    async fn removal_uses_the_scope_given_and_a_missing_app_has_none() {
         for scope in [Scope::User, Scope::System] {
             let args = Op::Uninstall("org.mozilla.firefox".into()).args(scope).expect("valid");
             assert_eq!(args[1], scope.flag());
         }
         // `flatpak` itself missing: nothing can be found, nothing is claimed.
         if koon_sys::which("flatpak").is_none() {
-            let found = futures::executor::block_on(installed_scope("org.mozilla.firefox", Scope::System));
+            let found = installed_scope("org.mozilla.firefox", Scope::System).await;
             assert_eq!(found, None);
         }
-        assert_eq!(futures::executor::block_on(installed_scope("--user", Scope::User)), None);
+        assert_eq!(installed_scope("--user", Scope::User).await, None);
     }
 
     #[test]
